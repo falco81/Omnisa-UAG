@@ -630,6 +630,103 @@ def step_vcenter() -> VCenter:
                 fail("Cannot continue without vCenter.", 2)
 
 
+MGMT_HINTS = ("mgmt", "manag", "admin", "adm")
+
+
+def probe_port(ip: str, port: int = 9443, timeout: float = 2.0) -> bool:
+    """True when a TCP connection to ip:port succeeds within the timeout."""
+    import socket
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def default_mgmt_index(candidates: list[dict], reachable: dict | None = None) -> int:
+    """Best guess which candidate is the management IP:
+       1. reachable on 9443 AND on a port group named like management
+       2. any candidate reachable on 9443
+       3. port group named like management
+       4. NIC1 (UAG twonic/threenic: eth1 = management network)
+       5. the first candidate"""
+    reachable = reachable or {}
+
+    def is_mgmt_net(c):
+        return any(h in (c["network"] or "").lower() for h in MGMT_HINTS)
+
+    for test in (lambda c: reachable.get(c["ip"]) and is_mgmt_net(c),
+                 lambda c: reachable.get(c["ip"]),
+                 is_mgmt_net,
+                 lambda c: c["nic"] == 1):
+        for i, c in enumerate(candidates):
+            if test(c):
+                return i
+    return 0
+
+
+def ask_mgmt_ip(candidates: list[dict], message: str,
+                probe: bool = True, default_nic: int | None = None) -> dict:
+    """
+    Lets the user pick the management (Admin API) IP from several NIC
+    addresses. Each candidate: {ip, prefix, network, nic}. Optionally probes
+    TCP 9443 on all candidates in parallel and shows the result. Returns the
+    chosen candidate (nic = None when the IP was entered manually).
+    """
+    reachable: dict = {}
+    if probe:
+        from concurrent.futures import ThreadPoolExecutor
+        info(f"Probing port 9443 on {len(candidates)} address(es) ...")
+        with ThreadPoolExecutor(max_workers=len(candidates)) as ex:
+            results = ex.map(lambda c: probe_port(c["ip"]), candidates)
+        reachable = {c["ip"]: r for c, r in zip(candidates, results)}
+
+    if default_nic is not None:
+        idx = next((i for i, c in enumerate(candidates)
+                    if c["nic"] == default_nic), None)
+        if idx is None:
+            idx = default_mgmt_index(candidates, reachable)
+    else:
+        idx = default_mgmt_index(candidates, reachable)
+
+    choices = []
+    for c in candidates:
+        role = NIC_ROLES[c["nic"]] if c["nic"] is not None and \
+            c["nic"] < len(NIC_ROLES) else "?"
+        addr = f"{c['ip']}/{c['prefix']}" if c.get("prefix") else c["ip"]
+        status = ""
+        if probe:
+            status = "9443 reachable" if reachable.get(c["ip"]) else "9443 no response"
+        nic_label = f"NIC{c['nic']}" if c["nic"] is not None else "NIC?"
+        title = (f"{nic_label} ({role:<17}) {addr:<19} "
+                 f"'{c['network'] or '-'}'  {status}")
+        choices.append(Choice(title=title, value=c))
+    manual = {"ip": None, "prefix": None, "network": "", "nic": None}
+    choices.append(Choice(title="Enter the management IP manually",
+                          value=manual))
+
+    chosen = ask_select(message, choices, default=choices[idx])
+    if chosen["ip"] is None:
+        ip = ask_text("Management IP:", validate=lambda v: True if is_ipv4(v.strip())
+                      else "Enter a valid IPv4 address")
+        chosen = {"ip": ip, "prefix": None, "network": "", "nic": None}
+    return chosen
+
+
+def vm_ipv4_candidates(vm) -> list[dict]:
+    """All IPv4 addresses reported by VMware Tools, with NIC index/port group."""
+    out = []
+    for i, nic in enumerate(VCenter.vm_nics(vm)):
+        for addr, prefix in nic["ips"]:
+            if is_ipv4(addr) and not addr.startswith("169.254."):
+                out.append({"ip": addr, "prefix": prefix,
+                            "network": nic["network"], "nic": i})
+    primary = VCenter.vm_primary_ip(vm)
+    if primary and is_ipv4(primary) and primary not in [c["ip"] for c in out]:
+        out.append({"ip": primary, "prefix": None, "network": "", "nic": None})
+    return out
+
+
 def step_pick_source_vm(vc: VCenter):
     hdr("2/8", "Select the source UAG virtual machine")
     flt = ask_text("Filter VM names (substring, empty = show all):", default="uag")
@@ -652,19 +749,36 @@ def step_pick_source_vm(vc: VCenter):
     if vm.runtime.powerState != vim.VirtualMachinePowerState.poweredOn:
         fail(f"VM '{vm.name}' is not powered on - the wizard needs to reach its "
              f"Admin API to export the configuration.", 2)
-    ip = VCenter.vm_primary_ip(vm)
-    if not ip:
+
+    # VMware Tools' "primary" IP is often the Internet NIC on multi-NIC
+    # appliances - let the user choose the management (Admin API) IP.
+    candidates = vm_ipv4_candidates(vm)
+    if not candidates:
         ip = ask_text("VMware Tools did not report an IP. Enter the UAG "
-                      "management IP manually:", validate=non_empty)
-    ok(f"Selected '{vm.name}' ({ip})")
-    return vm, ip
+                      "management IP manually:",
+                      validate=lambda v: True if is_ipv4(v.strip())
+                      else "Enter a valid IPv4 address")
+        mgmt_nic = None
+    elif len(candidates) == 1:
+        ip, mgmt_nic = candidates[0]["ip"], candidates[0]["nic"]
+    else:
+        info(f"'{vm.name}' has {len(candidates)} IPv4 addresses - select the "
+             f"one the Admin API (port 9443) listens on.")
+        chosen = ask_mgmt_ip(candidates,
+                             "Management IP of the source UAG (Admin API):")
+        ip, mgmt_nic = chosen["ip"], chosen["nic"]
+    ok(f"Selected '{vm.name}' - management IP {ip}"
+       + (f" (NIC{mgmt_nic})" if mgmt_nic is not None else ""))
+    return vm, ip, mgmt_nic
 
 
-def step_discover(vc: VCenter, vm) -> dict:
+def step_discover(vc: VCenter, vm, mgmt_ip: str = "",
+                  mgmt_nic: int | None = None) -> dict:
     hdr("3/8", "Discover source VM settings")
     d = {
         "name": vm.name,
-        "primary_ip": VCenter.vm_primary_ip(vm),
+        "primary_ip": mgmt_ip or VCenter.vm_primary_ip(vm),
+        "mgmt_nic": mgmt_nic,
         "nics": VCenter.vm_nics(vm),
         "ipstack": VCenter.vm_ipstack(vm),
         "placement": VCenter.vm_placement(vm),
@@ -678,7 +792,8 @@ def step_discover(vc: VCenter, vm) -> dict:
     print(f"    Folder     : {d['folder'] or '(datacenter root)'}")
     for i, nic in enumerate(d["nics"]):
         ips = ", ".join(f"{a}/{p}" for a, p in nic["ips"] if is_ipv4(a)) or "-"
-        print(f"    NIC{i}       : portgroup '{nic['network']}'  IP: {ips}")
+        tag = "  <- management / Admin API" if i == mgmt_nic else ""
+        print(f"    NIC{i}       : portgroup '{nic['network']}'  IP: {ips}{tag}")
     print(f"    Gateway    : {st['gateway'] or '-'}    DNS: "
           f"{' '.join(st['dns']) or '-'}    Search: {' '.join(st['search']) or '-'}")
     return d
@@ -884,7 +999,10 @@ def step_deploy_params(vc: VCenter, disco: dict, artifacts: dict,
         old = disco["nics"][i] if i < len(disco["nics"]) else \
             {"network": "", "ips": []}
         v4 = next(((a, pre) for a, pre in old["ips"] if is_ipv4(a)), None)
-        print(f"{Fore.CYAN}  --- NIC{i} ({NIC_ROLES[i]}) ---{Style.RESET_ALL}")
+        mgmt_tag = "  [management / Admin API on the source]" \
+            if i == disco.get("mgmt_nic") else ""
+        print(f"{Fore.CYAN}  --- NIC{i} ({NIC_ROLES[i]}) ---{Style.RESET_ALL}"
+              f"{mgmt_tag}")
         net_default = old["network"] if old["network"] in networks else networks[0]
         net = ask_select(f"  Port group for NIC{i}:", networks,
                          default=net_default)
@@ -897,6 +1015,7 @@ def step_deploy_params(vc: VCenter, disco: dict, artifacts: dict,
                             "255.255.255.0", validate=non_empty)
         p["nics"].append({"network": net, "ip": ip, "netmask": mask})
 
+    p["mgmt_nic"] = disco.get("mgmt_nic")
     p["defaultGateway"] = ask_text("Default gateway:", default=st["gateway"])
     p["dns"] = ask_text("DNS servers (space separated):",
                         default=" ".join(st["dns"][:2]))
@@ -997,6 +1116,27 @@ def find_ovftool() -> str:
     return found
 
 
+def step_pick_new_mgmt_ip(p: dict) -> str:
+    """Management (Admin API) IP of the NEW appliance - the one the wizard
+    waits on and imports the configuration into. With several static NIC
+    addresses the user picks it (default: the NIC that carried the
+    management IP on the source)."""
+    candidates = [{"ip": n["ip"], "prefix": None, "network": n["network"],
+                   "nic": i} for i, n in enumerate(p["nics"]) if n["ip"]]
+    if not candidates:
+        return ask_text("DHCP was used - enter the management IP the new "
+                        "appliance received:",
+                        validate=lambda v: True if is_ipv4(v.strip())
+                        else "Enter a valid IPv4 address")
+    if len(candidates) == 1:
+        return candidates[0]["ip"]
+    chosen = ask_mgmt_ip(candidates,
+                         "Management IP of the NEW appliance (Admin API "
+                         "used for the import):",
+                         probe=False, default_nic=p.get("mgmt_nic"))
+    return chosen["ip"]
+
+
 def step_deploy_and_restore(cp: configparser.ConfigParser, artifacts: dict,
                             p: dict, settings_file: Path) -> int:
     hdr("8/8", "Deploy the new appliance and restore the configuration")
@@ -1043,10 +1183,7 @@ def step_deploy_and_restore(cp: configparser.ConfigParser, artifacts: dict,
     ok(f"Appliance '{p['name']}' deployed and powered on.")
 
     # restore --------------------------------------------------------------
-    new_ip = next((n["ip"] for n in p["nics"] if n["ip"]), "")
-    if not new_ip:
-        new_ip = ask_text("DHCP was used - enter the IP the new appliance "
-                          "received:", validate=non_empty)
+    new_ip = step_pick_new_mgmt_ip(p)
     client = UagClient(host=new_ip, admin_user="admin",
                        admin_password=p["admin_pwd"])
     info(f"Waiting for the Admin API on https://{new_ip}:9443 ...")
@@ -1179,6 +1316,7 @@ def run_restore_mode(settings_path: Path) -> int:
         disco = {
             "name": uag_name or settings_path.stem,
             "primary_ip": "",
+            "mgmt_nic": None,
             "nics": [],
             "ipstack": {"gateway": "", "v6gateway": "", "dns": [], "search": []},
             "placement": placement,
@@ -1232,8 +1370,8 @@ def main() -> int:
 
     vc = step_vcenter()
     try:
-        vm, mgmt_ip = step_pick_source_vm(vc)
-        disco = step_discover(vc, vm)
+        vm, mgmt_ip, mgmt_nic = step_pick_source_vm(vc)
+        disco = step_discover(vc, vm, mgmt_ip, mgmt_nic)
         settings, settings_file, _ = step_export_config(mgmt_ip, vm.name)
         step_poweroff_old(vc, vm)
         artifacts = step_pick_artifacts()
