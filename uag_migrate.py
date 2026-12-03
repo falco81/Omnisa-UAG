@@ -225,8 +225,43 @@ def preflight(ini_path: str, old_host: str | None, old_client_factory=None,
             old_client_factory().get_system_health()
         except Exception as e:
             from uag_api import describe_error as _de
-            problems.append(f"Old UAG {old_host} does not respond on the Admin API: {_de(e)}")
+            problems.append(f"Old UAG {old_host} does not respond on the Admin API: {_de(e)}"
+                            f" - on multi-NIC appliances use the management IP, "
+                            f"not the Internet-facing one")
 
+    return problems
+
+
+def check_new_mgmt_host(ini_path: str, new_host: str) -> list[str]:
+    """
+    Sanity check of --new-host against the INI. On two/three-NIC UAGs the
+    Admin API (9443) normally listens on the management NIC (ip1), not on
+    the Internet NIC (ip0) - a wrong --new-host would only surface as a
+    10-15 minute timeout after the deployment, so catch it up front.
+    Returns a list of problems (empty = OK or nothing to check, e.g. DHCP).
+    """
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str
+    try:
+        with open(ini_path, encoding="utf-8-sig") as f:
+            cp.read_file(f)
+    except OSError:
+        return []          # reported by preflight already
+    ips = {n: cp.get("General", f"ip{n}", fallback="").strip() for n in (0, 1, 2)}
+    ips = {n: ip for n, ip in ips.items() if ip}
+    if not ips:
+        return []          # DHCP - nothing to compare against
+    dep = cp.get("General", "deploymentOption", fallback="onenic").strip().lower()
+    problems = []
+    if new_host not in ips.values():
+        listed = ", ".join(f"ip{n}={ip}" for n, ip in sorted(ips.items()))
+        problems.append(f"--new-host {new_host} does not match any NIC address "
+                        f"in the INI ({listed}).")
+    elif not dep.startswith("onenic") and new_host == ips.get(0) and 1 in ips:
+        problems.append(f"--new-host {new_host} is ip0 (Internet NIC). On "
+                        f"{dep} deployments the Admin API normally listens on "
+                        f"the management NIC - use --new-host {ips[1]} (ip1).")
     return problems
 
 
@@ -368,6 +403,7 @@ def cmd_migrate(args) -> int:
         old_client_factory=lambda: UagClient(host=args.old_host, admin_user=args.user,
                                              admin_password=old_pw),
         cert_pem=args.cert_pem, key_pem=args.key_pem)
+    problems += check_new_mgmt_host(ini, args.new_host)
     if problems:
         print("[!] Preflight check failed:")
         for p in problems:
@@ -451,7 +487,10 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, host_flag="--host"):
-        p.add_argument(host_flag, required=True)
+        p.add_argument(host_flag, required=True,
+                       help="Management (Admin API, port 9443) IP/FQDN of the UAG - "
+                            "on multi-NIC appliances the management NIC, not the "
+                            "Internet-facing one")
         p.add_argument("--user", default="admin")
         p.add_argument("--password", default=None)
 
@@ -504,8 +543,12 @@ def main() -> int:
     p.set_defaults(func=cmd_quiesce)
 
     p = sub.add_parser("migrate", help="Complete old -> new migration")
-    p.add_argument("--old-host", required=True)
-    p.add_argument("--new-host", required=True, help="IP of the new UAG (ip0 from the INI)")
+    p.add_argument("--old-host", required=True,
+                   help="Management (Admin API) IP/FQDN of the old UAG - not the "
+                        "Internet-facing address on multi-NIC appliances")
+    p.add_argument("--new-host", required=True,
+                   help="Management (Admin API) IP of the new UAG: ip0 on one-NIC, "
+                        "ip1 on two/three-NIC deployments")
     p.add_argument("--ini", required=True)
     p.add_argument("--set", action="append", metavar="Section.key=value",
                    help="Override an INI value, repeatable "

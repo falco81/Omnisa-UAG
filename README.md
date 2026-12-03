@@ -214,7 +214,10 @@ py uag_wizard.py --plain     # classic input() for text prompts (see note below)
 
 ```
 [1/8] Connect to vCenter          hostname, user, password (retry on failure)
-[2/8] Select the source UAG VM    name filter + arrow-key list (name, state, IP)
+[2/8] Select the source UAG VM    name filter + arrow-key list (name, state, IP);
+                                  multi-NIC appliance -> pick the management
+                                  (Admin API) IP from all NIC addresses, each
+                                  probed on TCP 9443
 [3/8] Discover source settings    via VMware Tools: per-NIC IP/prefix/port group,
                                   default gateway, DNS, search domains, datastore,
                                   VM folder, cluster/host, datacenter
@@ -241,6 +244,7 @@ py uag_wizard.py --plain     # classic input() for text prompts (see note below)
 **Key behaviours:**
 
 - The new appliance keeps the **same IP address** -- no load balancer or DNS change is needed. The old VM must therefore be down before the deployment starts (step 5).
+- **Multi-NIC appliances:** VMware Tools' "primary" IP is frequently the Internet NIC, not the management one. When the source VM reports more than one IPv4 address, the wizard lists every address with its NIC role, port group and a live TCP 9443 probe result, and pre-selects the most likely management IP (reachable on 9443 + management-like port group name, then NIC1, which is the management NIC in UAG two/three-NIC deployments). The chosen NIC is remembered: step 7 marks it, and step 8 offers the matching NIC of the new appliance as the default Admin API address for the import. A manual-entry option is always available.
 - The migration JSON is **re-read from disk right before the import**. You can edit the file while ovftool is running (e.g. add a RADIUS shared secret); invalid JSON triggers a fix-and-retry prompt instead of a crash.
 - The `uagName` prompt is pre-filled from `systemSettings.uagName` in the exported JSON (falls back to the VM name).
 - Yes/no questions require **Enter** to confirm -- typing `y`/`n` alone does not submit.
@@ -333,6 +337,8 @@ py uag_migrate.py migrate ^
 
 **Preflight** runs before anything is touched: ovftool located, OVA exists and looks like a UAG image, INI has `source=`/`ds=`/`target=`, certificate files exist, PEM key is PKCS#1, and the old UAG responds on its Admin API. A safety guard aborts when the new VM name matches the old one (`ovftool --overwrite` would delete it).
 
+**Multi-NIC appliances:** every `--host` / `--old-host` / `--new-host` must be the **management** (Admin API, port 9443) address. On two/three-NIC UAGs that is the management NIC (`ip1`), not the Internet NIC (`ip0`). `migrate` checks `--new-host` against the INI in preflight and stops when it matches no NIC or points at `ip0` of a multi-NIC deployment; an unreachable `--old-host` is reported with the same hint.
+
 **`--set Section.key=value`** overrides template INI values without modifying the template (a `*.runtime.ini` copy is created) -- one template serves all appliances and repeated migrations.
 
 **`--secrets secrets.json`** patches secrets into the exported JSON before the import; the format is a flat map of JSON paths to values:
@@ -345,8 +351,8 @@ py uag_migrate.py migrate ^
 
 | Flag                    | Default    | Description                                             |
 | ----------------------- | ---------- | ------------------------------------------------------- |
-| `--old-host`            | required   | Old UAG management IP/FQDN                              |
-| `--new-host`            | required   | New UAG IP (ip0 from the INI)                           |
+| `--old-host`            | required   | Old UAG management (Admin API) IP/FQDN -- not the Internet-facing address on multi-NIC appliances |
+| `--new-host`            | required   | Management (Admin API) IP of the new UAG: ip0 on one-NIC, ip1 on two/three-NIC deployments -- checked against the INI in preflight |
 | `--ini`                 | required   | Deployment INI template                                 |
 | `--set`                 | repeatable | INI override, `Section.key=value`                       |
 | `--secrets`             | --         | JSON file with secrets to patch before the import       |

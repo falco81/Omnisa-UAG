@@ -744,6 +744,13 @@ def main() -> int:
                 print("Note that the IP addresses will be set to the specified "
                       "IP addresses for each NIC")
             print(f"UAG virtual appliance {ap_name} deployed successfully")
+            dep = get_deployment_option(cp)
+            mgmt = (get(cp, "General", "ip1") if not dep.startswith("onenic")
+                    else "") or get(cp, "General", "ip0")
+            if mgmt:
+                nic = "ip1, management NIC" if mgmt == get(cp, "General", "ip1") \
+                    and not dep.startswith("onenic") else "ip0"
+                print(f"Admin UI: https://{mgmt}:9443/admin/  ({nic})")
         else:
             print(f"UAG deployment failed. Further information may be found "
                   f"in the log file {log_file}")
