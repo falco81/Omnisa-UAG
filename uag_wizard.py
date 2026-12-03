@@ -487,23 +487,84 @@ class VCenter:
 
     @staticmethod
     def vm_ipstack(vm) -> dict:
-        """{gateway, v6gateway, dns:[...], search:[...]}"""
-        out = {"gateway": "", "v6gateway": "", "dns": [], "search": []}
+        """{gateway, v6gateway, dns:[...], search:[...],
+            routes: {nic_index: ["net/prefix gw", ...]}} from VMware Tools.
+        Static routes = IPv4 routes with a gateway that are not the default
+        route; the route's device (index into guest.net) is mapped to the
+        hardware NIC order via the MAC address."""
+        out = {"gateway": "", "v6gateway": "", "dns": [], "search": [],
+               "routes": {}}
         if not (vm.guest and vm.guest.ipStack):
             return out
         st = vm.guest.ipStack[0]
         if st.dnsConfig:
             out["dns"] = list(st.dnsConfig.ipAddress or [])
             out["search"] = list(st.dnsConfig.searchDomain or [])
+
+        # guest.net index -> hardware NIC index (vm_nics order) via MAC
+        hw_macs = []
+        for dev in (vm.config.hardware.device if vm.config else []):
+            if isinstance(dev, vim.vm.device.VirtualEthernetCard):
+                hw_macs.append((dev.macAddress or "").lower())
+        guest_macs = [(g.macAddress or "").lower() for g in (vm.guest.net or [])]
+
+        def nic_of(device) -> int | None:
+            try:
+                mac = guest_macs[int(device)]
+                return hw_macs.index(mac)
+            except (ValueError, IndexError, TypeError):
+                return None
+
         if st.ipRouteConfig and st.ipRouteConfig.ipRoute:
             for r in st.ipRouteConfig.ipRoute:
                 gw = r.gateway.ipAddress if r.gateway else None
-                if not gw:
+                if not gw or gw in ("0.0.0.0", "::"):
                     continue
                 if r.network in ("0.0.0.0",) and r.prefixLength == 0:
                     out["gateway"] = gw
+                    continue
                 if r.network in ("::",) and r.prefixLength == 0:
                     out["v6gateway"] = gw
+                    continue
+                if not is_ipv4(r.network or "") or not is_ipv4(gw):
+                    continue
+                nic = nic_of(r.gateway.device)
+                if nic is None:
+                    continue
+                out["routes"].setdefault(nic, []).append(
+                    f"{r.network}/{r.prefixLength} {gw}")
+        return out
+
+    # vApp (OVF) properties of the UAG appliance that hold network settings
+    # which the UAG configuration export does NOT contain
+    VAPP_NET_PROPS = ("routes0", "routes1", "routes2",
+                      "policyRouteGateway0", "policyRouteGateway1",
+                      "policyRouteGateway2", "forwardrules",
+                      "defaultGateway", "v6DefaultGateway", "DNS",
+                      "ip0", "ip1", "ip2", "netmask0", "netmask1", "netmask2",
+                      "forceNetmask0", "forceNetmask1", "forceNetmask2")
+
+    @staticmethod
+    def vm_vapp_props(vm) -> dict:
+        """Network-related vApp properties (vApp Options) of the VM. Only
+        the whitelisted keys are read - password / settingsJSON properties
+        are deliberately ignored."""
+        out = {}
+        try:
+            props = vm.config.vAppConfig.property if (
+                vm.config and vm.config.vAppConfig) else []
+        except Exception:
+            return out
+        wanted = {k.lower(): k for k in VCenter.VAPP_NET_PROPS}
+        for pr in props or []:
+            pid = (pr.id or "").strip()
+            key = wanted.get(pid.lower())
+            if not key:
+                continue
+            val = (pr.value if pr.value not in (None, "") else
+                   (pr.defaultValue or "")).strip()
+            if val:
+                out[key] = val
         return out
 
     @staticmethod
@@ -783,6 +844,7 @@ def step_discover(vc: VCenter, vm, mgmt_ip: str = "",
         "ipstack": VCenter.vm_ipstack(vm),
         "placement": VCenter.vm_placement(vm),
         "folder": VCenter.vm_folder_path(vm),
+        "vapp": VCenter.vm_vapp_props(vm),
     }
     pl, st = d["placement"], d["ipstack"]
     print(f"    VM name    : {d['name']}")
@@ -794,8 +856,26 @@ def step_discover(vc: VCenter, vm, mgmt_ip: str = "",
         ips = ", ".join(f"{a}/{p}" for a, p in nic["ips"] if is_ipv4(a)) or "-"
         tag = "  <- management / Admin API" if i == mgmt_nic else ""
         print(f"    NIC{i}       : portgroup '{nic['network']}'  IP: {ips}{tag}")
-    print(f"    Gateway    : {st['gateway'] or '-'}    DNS: "
-          f"{' '.join(st['dns']) or '-'}    Search: {' '.join(st['search']) or '-'}")
+    vapp = d["vapp"]
+    gw = vapp.get("defaultGateway") or st["gateway"]
+    print(f"    Gateway    : {gw or '-'}    DNS: "
+          f"{vapp.get('DNS') or ' '.join(st['dns']) or '-'}    "
+          f"Search: {' '.join(st['search']) or '-'}")
+    for i in range(max(3, len(d["nics"]))):
+        src, routes = "", ""
+        if vapp.get(f"routes{i}"):
+            src, routes = "vApp options", vapp[f"routes{i}"]
+        elif st["routes"].get(i):
+            src, routes = "guest routing table", ",".join(st["routes"][i])
+        if routes:
+            print(f"    Routes NIC{i}: {routes}  (from {src})")
+        if vapp.get(f"policyRouteGateway{i}"):
+            print(f"    PolicyGW{i} : {vapp[f'policyRouteGateway{i}']}  (vApp options)")
+    if vapp.get("forwardrules"):
+        print(f"    Fwd rules  : {vapp['forwardrules']}  (vApp options)")
+    if not vapp:
+        info("No network vApp properties readable on the source VM - static "
+             "routes are taken from the guest routing table (VMware Tools).")
     return d
 
 
@@ -956,10 +1036,38 @@ NIC_ROLES = ["Internet", "ManagementNetwork", "BackendNetwork"]
 NIC_NET_KEYS = ["netInternet", "netManagementNetwork", "netBackendNetwork"]
 
 
+ROUTE_RE = re.compile(
+    r"^\s*(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})\s+(\d{1,3}(?:\.\d{1,3}){3})\s*$")
+
+
+def validate_routes(text: str):
+    """UAG routes syntax (routes0/1/2): comma-separated 'network/prefix
+    gateway' entries, e.g. '10.20.0.0/16 10.0.1.1,192.168.5.0/24 10.0.1.1'.
+    Empty = no static routes."""
+    if not text.strip():
+        return True
+    for entry in text.split(","):
+        m = ROUTE_RE.match(entry)
+        if not m or int(m.group(2)) > 32:
+            return (f"Invalid route '{entry.strip()}' - expected "
+                    f"'network/prefix gateway', comma separated")
+    return True
+
+
+def normalize_routes(text: str) -> str:
+    return ",".join(" ".join(e.split()) for e in text.split(",") if e.strip())
+
+
+def ip_or_empty(text: str):
+    return True if not text.strip() or is_ipv4(text.strip()) \
+        else "Enter a valid IPv4 address (or leave empty)"
+
+
 def step_deploy_params(vc: VCenter, disco: dict, artifacts: dict,
                        settings: dict) -> dict:
     hdr("7/8", "New appliance parameters (pre-filled from the source VM)")
     pl, st = disco["placement"], disco["ipstack"]
+    vapp = disco.get("vapp") or {}
     p: dict = {}
 
     # --- identity ----------------------------------------------------------
@@ -1010,15 +1118,47 @@ def step_deploy_params(vc: VCenter, disco: dict, artifacts: dict,
                       default=v4[0] if v4 else "")
         mask = ""
         if ip:
-            mask = ask_text(f"  Netmask for NIC{i}:",
-                            default=prefix_to_netmask(v4[1]) if v4 else
-                            "255.255.255.0", validate=non_empty)
-        p["nics"].append({"network": net, "ip": ip, "netmask": mask})
+            mask_default = (prefix_to_netmask(v4[1]) if v4 else
+                            vapp.get(f"netmask{i}") or
+                            vapp.get(f"forceNetmask{i}") or "255.255.255.0")
+            mask = ask_text(f"  Netmask for NIC{i}:", default=mask_default,
+                            validate=non_empty)
+
+        # static routes - vApp property routes{i} of the source appliance,
+        # falling back to the routing table VMware Tools reports
+        routes_default = vapp.get(f"routes{i}") or \
+            ",".join(st.get("routes", {}).get(i, []))
+        routes = normalize_routes(ask_text(
+            f"  Static routes for NIC{i} ('net/prefix gateway', comma "
+            f"separated; empty = none):",
+            default=routes_default, validate=validate_routes))
+
+        prgw = ""
+        if vapp.get(f"policyRouteGateway{i}"):
+            prgw = ask_text(f"  Policy route gateway for NIC{i} "
+                            f"(empty = none):",
+                            default=vapp[f"policyRouteGateway{i}"],
+                            validate=ip_or_empty)
+        p["nics"].append({"network": net, "ip": ip, "netmask": mask,
+                          "routes": routes, "policyRouteGateway": prgw})
 
     p["mgmt_nic"] = disco.get("mgmt_nic")
-    p["defaultGateway"] = ask_text("Default gateway:", default=st["gateway"])
+    p["defaultGateway"] = ask_text(
+        "Default gateway:",
+        default=vapp.get("defaultGateway") or st["gateway"],
+        validate=ip_or_empty)
+    p["v6DefaultGateway"] = ""
+    if vapp.get("v6DefaultGateway") or st.get("v6gateway"):
+        p["v6DefaultGateway"] = ask_text(
+            "IPv6 default gateway (empty = none):",
+            default=vapp.get("v6DefaultGateway") or st.get("v6gateway", ""))
+    p["forwardrules"] = ""
+    if vapp.get("forwardrules"):
+        p["forwardrules"] = ask_text(
+            "Forward rules (forwardrules, empty = none):",
+            default=vapp["forwardrules"])
     p["dns"] = ask_text("DNS servers (space separated):",
-                        default=" ".join(st["dns"][:2]))
+                        default=vapp.get("DNS") or " ".join(st["dns"][:2]))
     p["dnsSearch"] = ask_text("DNS search domains (space separated):",
                               default=" ".join(st["search"][:2]))
 
@@ -1078,6 +1218,15 @@ def build_ini(disco: dict, artifacts: dict, p: dict) -> configparser.ConfigParse
             g[f"netmask{i}"] = nic["netmask"]
     if p["defaultGateway"]:
         g["defaultGateway"] = p["defaultGateway"]
+    if p.get("v6DefaultGateway"):
+        g["v6DefaultGateway"] = p["v6DefaultGateway"]
+    if p.get("forwardrules"):
+        g["forwardrules"] = p["forwardrules"]
+    for i, nic in enumerate(p["nics"]):
+        if nic.get("routes"):
+            g[f"routes{i}"] = nic["routes"]
+        if nic.get("policyRouteGateway"):
+            g[f"policyRouteGateway{i}"] = nic["policyRouteGateway"]
     if p["dns"]:
         g["dns"] = p["dns"]
     if p["dnsSearch"]:
@@ -1151,6 +1300,13 @@ def step_deploy_and_restore(cp: configparser.ConfigParser, artifacts: dict,
     for i, nic in enumerate(p["nics"]):
         addr = f"{nic['ip']}/{nic['netmask']}" if nic["ip"] else "DHCP"
         print(f"    NIC{i}       : {nic['network']}  {addr}")
+    for i, nic in enumerate(p["nics"]):
+        if nic.get("routes"):
+            print(f"    Routes NIC{i}: {nic['routes']}")
+        if nic.get("policyRouteGateway"):
+            print(f"    PolicyGW{i} : {nic['policyRouteGateway']}")
+    if p.get("forwardrules"):
+        print(f"    Fwd rules  : {p['forwardrules']}")
     print(f"    Gateway    : {p['defaultGateway'] or '-'}    "
           f"DNS: {p['dns'] or '-'}")
     cert_name = artifacts["cert"].name if artifacts["cert"] else "self-signed"
@@ -1318,7 +1474,9 @@ def run_restore_mode(settings_path: Path) -> int:
             "primary_ip": "",
             "mgmt_nic": None,
             "nics": [],
-            "ipstack": {"gateway": "", "v6gateway": "", "dns": [], "search": []},
+            "ipstack": {"gateway": "", "v6gateway": "", "dns": [], "search": [],
+                        "routes": {}},
+            "vapp": {},
             "placement": placement,
             "folder": "",
         }

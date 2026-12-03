@@ -218,9 +218,11 @@ py uag_wizard.py --plain     # classic input() for text prompts (see note below)
                                   multi-NIC appliance -> pick the management
                                   (Admin API) IP from all NIC addresses, each
                                   probed on TCP 9443
-[3/8] Discover source settings    via VMware Tools: per-NIC IP/prefix/port group,
-                                  default gateway, DNS, search domains, datastore,
-                                  VM folder, cluster/host, datacenter
+[3/8] Discover source settings    via VMware Tools + the VM's vApp options:
+                                  per-NIC IP/prefix/port group, default gateway,
+                                  static routes (routes0/1/2), policy route
+                                  gateways, forward rules, DNS, search domains,
+                                  datastore, VM folder, cluster/host, datacenter
 [4/8] Export the configuration    UAG Admin REST API -> uag_settings_<vm>_<ts>.json
                                   + interactive prompts for secrets the export
                                   never contains (RADIUS shared secret, ...)
@@ -231,7 +233,8 @@ py uag_wizard.py --plain     # classic input() for text prompts (see note below)
                                   optional: same cert on the admin interface
 [7/8] New appliance parameters    VM name (default <old>-new), uagName (from the
                                   exported JSON), deployment option, per-NIC
-                                  port group + IP + netmask, gateway, DNS,
+                                  port group + IP + netmask + static routes,
+                                  gateway, DNS,
                                   datastore, folder, cluster -- ALL pre-filled
                                   from step 3; root/admin passwords with
                                   confirmation and UAG password-policy check
@@ -245,6 +248,7 @@ py uag_wizard.py --plain     # classic input() for text prompts (see note below)
 
 - The new appliance keeps the **same IP address** -- no load balancer or DNS change is needed. The old VM must therefore be down before the deployment starts (step 5).
 - **Multi-NIC appliances:** VMware Tools' "primary" IP is frequently the Internet NIC, not the management one. When the source VM reports more than one IPv4 address, the wizard lists every address with its NIC role, port group and a live TCP 9443 probe result, and pre-selects the most likely management IP (reachable on 9443 + management-like port group name, then NIC1, which is the management NIC in UAG two/three-NIC deployments). The chosen NIC is remembered: step 7 marks it, and step 8 offers the matching NIC of the new appliance as the default Admin API address for the import. A manual-entry option is always available.
+- **Static routes are migrated too.** A typical two-NIC UAG has the default gateway on the Internet NIC and static routes for the internal networks on the management/backend NIC. These live in the appliance's **vApp options** (OVF properties `routes0/1/2`, `policyRouteGateway0/1/2`, `forwardrules`), **not** in the UAG configuration export. The wizard reads them from the source VM's vApp options (falling back to the routing table reported by VMware Tools, mapped to the right NIC by MAC address), shows them in step 3, pre-fills a per-NIC *Static routes* prompt in step 7 (validated `network/prefix gateway`, comma separated) and passes them to the new appliance. Password and `settingsJSON` vApp properties are never read.
 - The migration JSON is **re-read from disk right before the import**. You can edit the file while ovftool is running (e.g. add a RADIUS shared secret); invalid JSON triggers a fix-and-retry prompt instead of a crash.
 - The `uagName` prompt is pre-filled from `systemSettings.uagName` in the exported JSON (falls back to the VM name).
 - Yes/no questions require **Enter** to confirm -- typing `y`/`n` alone does not submit.
@@ -339,6 +343,8 @@ py uag_migrate.py migrate ^
 
 **Multi-NIC appliances:** every `--host` / `--old-host` / `--new-host` must be the **management** (Admin API, port 9443) address. On two/three-NIC UAGs that is the management NIC (`ip1`), not the Internet NIC (`ip0`). `migrate` checks `--new-host` against the INI in preflight and stops when it matches no NIC or points at `ip0` of a multi-NIC deployment; an unreachable `--old-host` is reported with the same hint.
 
+**Static routes:** the JSON export does not contain network settings. For INI-based workflows (C, D, E) put the source appliance's routes into the INI (`routes1=10.20.0.0/16 10.0.1.1,10.30.0.0/16 10.0.1.1`), or pass them with `--set General.routes1=...`. You find them on the old VM in vCenter under *Configure -> vApp Options -> Properties*.
+
 **`--set Section.key=value`** overrides template INI values without modifying the template (a `*.runtime.ini` copy is created) -- one template serves all appliances and repeated migrations.
 
 **`--secrets secrets.json`** patches secrets into the exported JSON before the import; the format is a flat map of JSON paths to values:
@@ -399,6 +405,7 @@ The UAG configuration export intentionally omits sensitive material. Supply thes
 | TLS server certificate          | `[SSLCert]` at deploy time, or REST upload after import  |
 | RADIUS/SAML shared secrets      | Wizard prompts / `--secrets` file / edit the JSON        |
 | Keytab files (Kerberos)         | Re-upload manually in the Admin UI after the import      |
+| Static routes, policy route gateways, forward rules (vApp options) | Wizard: read from the source VM and pre-filled. CLI/INI workflows: set `routes0/1/2=`, `policyRouteGateway0/1/2=`, `forwardrules=` in `[General]` of the INI |
 
 The wizard's secret detector skips false positives such as `radiusCustomPassphraseHint` (a login-page UI text, not a secret).
 
