@@ -468,6 +468,7 @@ Unattended repair is possible (`-Repair -Force`), but recommended only inside a 
 | Repair `Skipped – confirmation not possible` | Non-interactive run; add `-Force`. |
 | *ORIGINAL COULD NOT BE RESTORED* | Immediately rename the `.bak` named in the message back to the container name. |
 | Work copy not deleted | `Get-DiskImage` / `Dismount-DiskImage`, then delete files in `-WorkFolder`. |
+| Deep scan `Failed` although the container attaches fine | Not an attach problem: `Repair-Volume -Scan` found NTFS metadata errors (e.g. `ScanErrorsFixedOnlineAlsoNeedSpotFix` = some errors fixed online on the scan copy, the rest needs an offline spot fix). Windows attaches such volumes normally; the errors are inside the file system. Repair with `-Repair` (or `chkdsk /f` on an attached copy). |
 | `Add-Type` error | Constrained Language Mode / AppLocker blocks inline C#; run from an allowed admin context. |
 
 ## Limitations

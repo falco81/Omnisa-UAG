@@ -876,7 +876,15 @@ function Test-VolumeFileSystem {
     $rvError = $null
     try {
         $res = [string]($Volume | Repair-Volume -Scan -ErrorAction Stop)
-        return [pscustomobject]@{ Ran = $true; Clean = ($res -eq 'NoErrorsFound'); Detail = "Repair-Volume -Scan: $res" }
+        $explain = switch -Wildcard ($res) {
+            'NoErrorsFound'        { 'no errors' }
+            '*AlsoNeedSpotFix'     { 'the volume attaches and is readable, but NTFS found metadata errors; some were fixed online on the scan copy, the rest needs an offline spot fix (chkdsk /spotfix or /f)' }
+            '*SpotFixNeeded*'      { 'the volume attaches and is readable, but NTFS found metadata errors that need an offline spot fix (chkdsk /spotfix or /f)' }
+            '*FullRepairNeeded*'   { 'NTFS found errors that need a full offline repair (chkdsk /f)' }
+            '*FixedOnline*'        { 'NTFS found errors and fixed them online on the scan copy - the original still contains them' }
+            default                { 'see Repair-Volume documentation' }
+        }
+        return [pscustomobject]@{ Ran = $true; Clean = ($res -eq 'NoErrorsFound'); Detail = "Repair-Volume -Scan: $res = $explain" }
     }
     catch {
         $rvError = (Get-InnermostException $_.Exception).Message
