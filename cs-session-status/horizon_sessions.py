@@ -4,10 +4,12 @@ horizon_sessions.py - Omnissa Horizon session report with a built-in web UI.
 
 Start the script, open the web UI, enter the Horizon Connection Server
 credentials in the browser (optionally saving them), and browse sessions.
-Default view: DISCONNECTED sessions logged on more than N days ago, sorted by
-duration (longest first). Selected sessions (single or bulk, after filtering)
-can be logged off from the UI; every logoff is written to
-horizon_sessions_audit.log next to the config file. Use --read-only to disable it.
+Default view: DISCONNECTED sessions that have been disconnected for more than
+N days, sorted by that time (longest first). --filter-by / the "Filter by" box
+switch the day limit to "since last connected" or "since logon" (Duration). Selected sessions (single or bulk, after filtering)
+can be logged off or reset (VM power reset, VDI only) from the UI; every action
+is written to horizon_sessions_audit.log next to the config file. Use
+--read-only to disable actions, --debug / --debug-body to trace API calls.
 
 Credentials entered in the UI can be saved to a JSON file in the directory the
 script was started from (default: ./horizon_sessions.json). On the next start
@@ -25,6 +27,8 @@ Examples:
   python horizon_sessions.py                         # https://127.0.0.1:8443/
   python horizon_sessions.py --listen 0.0.0.0 --web-user admin
   python horizon_sessions.py --no-web --days 30      # console, uses saved config
+  python horizon_sessions.py --debug                 # trace every API call
+  python horizon_sessions.py --debug-body --debug-file api_debug.log
 """
 
 import argparse
@@ -59,6 +63,70 @@ except ImportError:  # run without colours
 
 PAGE_SIZE = 1000
 
+# --------------------------------------------------------------------------- #
+# Debug output for API calls (--debug / --debug-body)
+# --------------------------------------------------------------------------- #
+DEBUG = {"level": 0, "max": 2000, "file": None}
+SECRET_KEYS = {"password", "access_token", "refresh_token", "id_token"}
+_print_lock = threading.Lock()
+
+
+def _redact(obj):
+    if isinstance(obj, dict):
+        return {k: ("***" if k in SECRET_KEYS else _redact(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact(x) for x in obj]
+    return obj
+
+
+def debug(msg):
+    if not DEBUG["level"]:
+        return
+    stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    line = f"{Fore.BLUE}[api {stamp}]{Style.RESET_ALL} {msg}"
+    with _print_lock:
+        print(line, file=sys.stderr, flush=True)
+        if DEBUG["file"]:
+            plain = line
+            for code in (Fore.BLUE, Fore.GREEN, Fore.YELLOW, Fore.RED, Fore.CYAN, Fore.MAGENTA, Style.RESET_ALL, Style.DIM):
+                if code:
+                    plain = plain.replace(code, "")
+            with open(DEBUG["file"], "a", encoding="utf-8") as f:
+                f.write(plain + "\n")
+
+
+def _short(data):
+    text = data if isinstance(data, str) else json.dumps(_redact(data), ensure_ascii=False)
+    limit = DEBUG["max"]
+    return text if len(text) <= limit else text[:limit] + f"... [{len(text) - limit} more chars]"
+
+
+def dbg_call(method, path, params, body, resp, elapsed, error=None):
+    if not DEBUG["level"]:
+        return
+    q = ("?" + "&".join(f"{k}={v}" for k, v in params.items())) if params else ""
+    ms = f"{elapsed * 1000:.0f} ms"
+    if error is not None:
+        debug(f"{Fore.RED}{method} {path}{q} -> {type(error).__name__}: {error} ({ms}){Style.RESET_ALL}")
+        return
+    colour = Fore.GREEN if resp.status_code < 300 else (Fore.YELLOW if resp.status_code < 500 else Fore.RED)
+    extra = f"{len(resp.content) / 1024:.1f} KB"
+    try:
+        js = resp.json() if resp.content else None
+    except ValueError:
+        js = None
+    if isinstance(js, list):
+        extra += f", items={len(js)}"
+    debug(f"{colour}{method} {path}{q} -> {resp.status_code} {resp.reason}{Style.RESET_ALL} ({ms}, {extra})")
+    if resp.status_code >= 400 and DEBUG["level"] < 2:
+        debug(f"   response: {_short(js if js is not None else resp.text)}")
+    if DEBUG["level"] >= 2:
+        if body is not None:
+            debug(f"   request body: {_short(body)}")
+        hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("set-cookie",)}
+        debug(f"   response headers: {_short(hdrs)}")
+        debug(f"   response body: {_short(js if js is not None else resp.text)}")
+
 
 # --------------------------------------------------------------------------- #
 # Horizon REST client
@@ -74,12 +142,26 @@ class HorizonClient:
         self.refresh_token = None
         self._lock = threading.Lock()
 
+    # -- low level call with optional debug output ------------------------- #
+    def _call(self, method, path, body=None, params=None, auth=True):
+        url = f"{self.base}{path}"
+        headers = {}
+        if auth:
+            headers["Authorization"] = f"Bearer {self.access_token}"
+        t0 = time.perf_counter()
+        try:
+            r = self.session.request(method, url, headers=headers, json=body, params=params,
+                                     timeout=self.timeout, verify=self.verify)
+        except requests.RequestException as e:
+            dbg_call(method, path, params, body, None, time.perf_counter() - t0, error=e)
+            raise
+        dbg_call(method, path, params, body, r, time.perf_counter() - t0)
+        return r
+
     def login(self):
-        r = self.session.post(
-            f"{self.base}/login",
-            json={"username": self.username, "password": self.password, "domain": self.domain},
-            timeout=self.timeout, verify=self.verify,
-        )
+        r = self._call("POST", "/login",
+                       {"username": self.username, "password": self.password, "domain": self.domain},
+                       auth=False)
         if r.status_code != 200:
             raise RuntimeError(f"Horizon login failed: HTTP {r.status_code} {r.text[:300]}")
         data = r.json()
@@ -88,9 +170,7 @@ class HorizonClient:
 
     def _refresh(self):
         if self.refresh_token:
-            r = self.session.post(f"{self.base}/refresh",
-                                  json={"refresh_token": self.refresh_token},
-                                  timeout=self.timeout, verify=self.verify)
+            r = self._call("POST", "/refresh", {"refresh_token": self.refresh_token}, auth=False)
             if r.status_code == 200:
                 self.access_token = r.json()["access_token"]
                 return
@@ -99,55 +179,64 @@ class HorizonClient:
     def logout(self):
         if self.refresh_token:
             try:
-                self.session.post(f"{self.base}/logout",
-                                  json={"refresh_token": self.refresh_token},
-                                  timeout=self.timeout, verify=self.verify)
+                self._call("POST", "/logout", {"refresh_token": self.refresh_token}, auth=False)
             except requests.RequestException:
                 pass
 
-    def get(self, path, params=None):
+    def _authed(self, method, path, body=None, params=None):
         for attempt in range(2):
             with self._lock:
                 if not self.access_token:
                     self.login()
-                headers = {"Authorization": f"Bearer {self.access_token}"}
-            r = self.session.get(f"{self.base}{path}", headers=headers,
-                                 params=params, timeout=self.timeout, verify=self.verify)
+            r = self._call(method, path, body, params)
             if r.status_code == 401 and attempt == 0:
+                debug(f"{Fore.YELLOW}401 on {path} -> refreshing access token and retrying{Style.RESET_ALL}")
                 with self._lock:
                     self._refresh()
                 continue
-            if r.status_code == 404:
-                return None
-            r.raise_for_status()
-            return r.json()
+            return r
         raise RuntimeError(f"Unauthorized on {path}")
+
+    def get(self, path, params=None):
+        r = self._authed("GET", path, params=params)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
 
     def post(self, path, body, params=None):
-        for attempt in range(2):
-            with self._lock:
-                if not self.access_token:
-                    self.login()
-                headers = {"Authorization": f"Bearer {self.access_token}"}
-            r = self.session.post(f"{self.base}{path}", headers=headers, json=body,
-                                  params=params, timeout=self.timeout, verify=self.verify)
-            if r.status_code == 401 and attempt == 0:
-                with self._lock:
-                    self._refresh()
-                continue
-            if r.status_code >= 400:
-                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
-            return r.json() if r.content else []
-        raise RuntimeError(f"Unauthorized on {path}")
+        r = self._authed("POST", path, body, params)
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
+        return r.json() if r.content else []
 
-    def logoff_sessions(self, session_ids, forced=True):
-        """POST /inventory/v1/sessions/action/logoff  -> list of BulkItemResponseInfo."""
-        results = []
-        for i in range(0, len(session_ids), 100):
-            chunk = session_ids[i:i + 100]
-            results.extend(self.post("/inventory/v1/sessions/action/logoff", chunk,
-                                     params={"forced": "true" if forced else "false"}) or [])
+    def session_action(self, action, session_ids, forced=True, batch=50, delay=2.0):
+        """POST /inventory/v1/sessions/action/{logoff|reset} in batches -> list of BulkItemResponseInfo.
+
+        The API only *accepts* the request; the agent / vCenter do the work afterwards
+        (asynchronously, throttled by the vCenter concurrency limits), so callers must verify.
+        """
+        params = {"forced": "true" if forced else "false"} if action == "logoff" else None
+        results, batch = [], max(1, int(batch))
+        total = (len(session_ids) + batch - 1) // batch
+        for n, i in enumerate(range(0, len(session_ids), batch), 1):
+            chunk = session_ids[i:i + batch]
+            debug(f"{action} batch {n}/{total}: {len(chunk)} session(s)")
+            try:
+                res = self.post(f"/inventory/v1/sessions/action/{action}", chunk, params=params) or []
+            except Exception as e:  # keep going with the next batch, report this one as failed
+                res = [{"id": sid, "status_code": 0, "error_messages": [f"batch request failed: {e}"]} for sid in chunk]
+            if isinstance(res, list):
+                results.extend(res)
+                bad = sum(1 for x in res if isinstance(x, dict) and not 200 <= int(x.get("status_code") or 0) < 300)
+                debug(f"{action} batch {n}/{total}: response items={len(res)} not_ok={bad}")
+            if n < total and delay > 0:
+                time.sleep(delay)
         return results
+
+    def session_states(self):
+        """Current {session_id: state} straight from Horizon (used to verify actions)."""
+        return {x.get("id"): x.get("session_state") for x in self.get_all("/inventory/v1/sessions")}
 
     def get_all(self, path):
         """Fetch every page of a paginated inventory endpoint."""
@@ -164,8 +253,10 @@ class HorizonClient:
 # Data collection
 # --------------------------------------------------------------------------- #
 class SessionCollector:
-    def __init__(self, client, resolve_users=True, threads=10):
+    def __init__(self, client, resolve_users=True, threads=10, dump_dir=None):
         self.client = client
+        self.dump_dir = dump_dir
+        self.pool_info = []   # all desktop pools with session counts, for the UI
         self.resolve_users = resolve_users
         self.threads = threads
         self.user_cache = {}
@@ -201,13 +292,74 @@ class SessionCollector:
         self.user_cache[sid] = name
         return name
 
+    def _get_all_safe(self, path):
+        try:
+            return self.client.get_all(path)
+        except requests.HTTPError as e:
+            print(f"{Fore.YELLOW}Warning: cannot read {path}: {e}{Style.RESET_ALL}", file=sys.stderr)
+            return []
+
+    def _dump(self, name, data):
+        if not self.dump_dir:
+            return
+        os.makedirs(self.dump_dir, exist_ok=True)
+        path = os.path.join(self.dump_dir, f"{datetime.now():%Y%m%d_%H%M%S}_{name}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, ensure_ascii=False)
+        debug(f"dumped {len(data) if isinstance(data, list) else 1} item(s) -> {path}")
+
+    def _resolve_missing_pools(self, pool_objs, sessions, machine_objs):
+        """Pools referenced by sessions/machines but missing in the pool list: look them up one by one."""
+        known = {p["id"] for p in pool_objs}
+        ref_s, ref_m = {}, {}
+        for x in sessions:
+            if x.get("desktop_pool_id"):
+                ref_s[x["desktop_pool_id"]] = ref_s.get(x["desktop_pool_id"], 0) + 1
+        for x in machine_objs:
+            if x.get("desktop_pool_id"):
+                ref_m[x["desktop_pool_id"]] = ref_m.get(x["desktop_pool_id"], 0) + 1
+        missing = (set(ref_s) | set(ref_m)) - known
+        debug(f"pools: listed={len(known)} referenced_by_sessions={len(ref_s)} "
+              f"referenced_by_machines={len(ref_m)} missing_from_list={len(missing)}")
+        for pid in sorted(missing):
+            obj = None
+            for ver in ("v1", "v2"):
+                try:
+                    obj = self.client.get(f"/inventory/{ver}/desktop-pools/{pid}")
+                except requests.HTTPError:
+                    obj = None
+                if obj:
+                    break
+            note = f"resolved as '{obj.get('name')}'" if obj else "NOT readable by this account"
+            print(f"{Fore.YELLOW}Pool {pid} ({ref_s.get(pid, 0)} sessions, {ref_m.get(pid, 0)} machines) "
+                  f"is missing from /inventory/v1/desktop-pools: {note}{Style.RESET_ALL}", file=sys.stderr)
+            pool_objs.append(obj if obj else {"id": pid, "name": f"unknown-pool-{pid[:8]}"})
+        return pool_objs
+
     def collect(self):
         sessions = self.client.get_all("/inventory/v1/sessions")
-        machines = self._name_map("/inventory/v1/machines", ("dns_name", "name"))
+        machine_objs = self._get_all_safe("/inventory/v1/machines")
+        machines = {m["id"]: m.get("dns_name") or m.get("name") for m in machine_objs}
         rds = self._name_map("/inventory/v1/rds-servers", ("dns_name", "name"))
-        pools = self._name_map("/inventory/v1/desktop-pools", ("display_name", "name"))
-        pool_ids = self._name_map("/inventory/v1/desktop-pools", ("name",))
-        farms = self._name_map("/inventory/v1/farms", ("display_name", "name"))
+        pool_objs = self._get_all_safe("/inventory/v1/desktop-pools")
+        farm_objs = self._get_all_safe("/inventory/v1/farms")
+        farms = {f["id"]: f.get("display_name") or f.get("name") for f in farm_objs}
+        for name, data in (("sessions", sessions), ("machines", machine_objs),
+                           ("desktop_pools", pool_objs), ("farms", farm_objs)):
+            self._dump(name, data)
+        pool_objs = self._resolve_missing_pools(pool_objs, sessions, machine_objs)
+        pools = {p["id"]: p.get("display_name") or p.get("name") for p in pool_objs}
+        pool_ids = {p["id"]: p.get("name") or p.get("display_name") for p in pool_objs}
+
+        def disc_timeout(pool):  # pool setting "Log off after disconnect" in minutes (None = never)
+            ss = ((pool.get("settings") or {}).get("session_settings") or {})
+            pol = ss.get("disconnected_session_timeout_policy")
+            if pol == "IMMEDIATE":
+                return 0
+            if pol == "AFTER":
+                return ss.get("disconnected_session_timeout_minutes")
+            return None
+        pool_timeout = {p["id"]: disc_timeout(p) for p in pool_objs}
 
         if self.resolve_users:
             sids = {s.get("user_id") for s in sessions if s.get("user_id")}
@@ -243,9 +395,11 @@ class SessionCollector:
                 "user": self.user_cache.get(sid, sid) if sid else "",
                 "pool": pools.get(pool_id, pool_id or ""),
                 "pool_id": pool_ids.get(pool_id, pool_id or ""),
+                "pool_disc_timeout_min": pool_timeout.get(pool_id),
                 "farm": farms.get(s.get("farm_id"), s.get("farm_id") or ""),
                 "machine": machines.get(machine_id) or rds.get(rds_id) or machine_id or rds_id or "",
                 "session_type": s.get("session_type", ""),
+                "resettable": bool(machine_id) and s.get("session_type", "DESKTOP") == "DESKTOP" and not rds_id,
                 "state": s.get("session_state", ""),
                 "protocol": s.get("session_protocol", ""),
                 "client_name": client.get("name", ""),
@@ -259,11 +413,24 @@ class SessionCollector:
                 "last_connected_time": last_conn,
                 "reconnected": bool(start and last_conn and last_conn - start > 60000),
                 "duration_s": int((now_ms - start) / 1000) if start else None,
-                "disconnected_for_s": int((now_ms - disc) / 1000) if disc else None,
+                # only meaningful while the session is actually disconnected
+                "disconnected_for_s": int((now_ms - disc) / 1000)
+                if disc and s.get("session_state") != "CONNECTED" else None,
+                "overdue": bool(disc and s.get("session_state") != "CONNECTED"
+                                and pool_timeout.get(pool_id) is not None
+                                and (now_ms - disc) / 60000 > pool_timeout[pool_id] + 15),
+                "since_last_connected_s": int((now_ms - last_conn) / 1000) if last_conn else None,
                 "last_session_s": int(s["last_session_duration_ms"] / 1000)
                 if s.get("last_session_duration_ms") else None,
                 "idle_s": int(s["idle_duration"]) * 60 if isinstance(s.get("idle_duration"), (int, float)) else None,
             })
+        counts = {}
+        for r in rows:
+            counts[r["pool_id"]] = counts.get(r["pool_id"], 0) + 1
+        self.pool_info = sorted(
+            [{"name": pool_ids[p["id"]], "display_name": pools[p["id"]], "sessions": counts.get(pool_ids[p["id"]], 0),
+              "disc_timeout_min": pool_timeout.get(p["id"]), "enabled": p.get("enabled")} for p in pool_objs],
+            key=lambda x: x["name"] or "")
         return rows
 
 
@@ -293,12 +460,21 @@ def invalidate(cache):
         cache.fetched_at = 0.0
 
 
-def filter_rows(rows, min_days, state="DISCONNECTED"):
+# What "older than N days" is measured on
+FILTER_BY = {
+    "disconnected": ("disconnected_for_s", "disconnected for more than"),
+    "last_connected": ("since_last_connected_s", "last connected more than"),
+    "logon": ("duration_s", "logged on more than"),
+}
+
+
+def filter_rows(rows, min_days, state="DISCONNECTED", by="disconnected"):
+    key = FILTER_BY.get(by, FILTER_BY["disconnected"])[0]
     limit = min_days * 86400
     out = [r for r in rows
            if (state == "ALL" or r["state"] == state)
-           and r["duration_s"] is not None and r["duration_s"] >= limit]
-    return sorted(out, key=lambda r: r["duration_s"], reverse=True)
+           and (limit <= 0 or (r[key] is not None and r[key] >= limit))]
+    return sorted(out, key=lambda r: (r[key] is not None, r[key] or 0, r["duration_s"] or 0), reverse=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -319,17 +495,18 @@ def fmt_ts(ms):
     return datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
 
 
-def print_console(rows, min_days, state):
+def print_console(rows, min_days, state, by="disconnected"):
+    metric, text = FILTER_BY.get(by, FILTER_BY["disconnected"])
     cols = [("User", "user"), ("Machine", "machine"), ("Pool", "pool_id"),
             ("Client", "client_name"), ("Ver", "client_version"),
             ("Start", "start_time"), ("Last conn.", "last_connected_time"), ("Duration", "duration_s"),
-            ("Disc. since", "disconnected_time"), ("State", "state")]
+            ("Disc. since", "disconnected_time"), ("Disc. for", "disconnected_for_s"), ("State", "state")]
 
     def cell(r, key):
         v = r[key]
         if key in ("start_time", "disconnected_time", "last_connected_time"):
             return fmt_ts(v)
-        if key == "duration_s":
+        if key.endswith("_s"):
             return fmt_duration(v)
         return str(v or "")
 
@@ -337,11 +514,11 @@ def print_console(rows, min_days, state):
     widths = [min(40, max([len(h)] + [len(t[i]) for t in table])) for i, (h, _) in enumerate(cols)]
 
     print(f"\n{Style.BRIGHT}{Fore.CYAN}Horizon sessions | state={state} | "
-          f"logged on more than {min_days:g} days ago | {len(rows)} sessions{Style.RESET_ALL}\n")
+          f"{text} {min_days:g} days | {len(rows)} sessions{Style.RESET_ALL}\n")
     print(Style.BRIGHT + "  ".join(h.ljust(w) for (h, _), w in zip(cols, widths)) + Style.RESET_ALL)
     print("-" * (sum(widths) + 2 * (len(widths) - 1)))
     for r, t in zip(rows, table):
-        days = (r["duration_s"] or 0) / 86400
+        days = (r[metric] or 0) / 86400
         colour = Fore.RED if days >= 2 * max(min_days, 1) else Fore.YELLOW
         if r["state"] == "CONNECTED":
             colour = Fore.GREEN
@@ -388,7 +565,11 @@ def save_config(path, cfg):
 class AppState:
     """Holds the current Horizon connection; replaced when the user logs in from the UI."""
 
-    def __init__(self, config_path, cache_ttl, resolve_users, read_only=False):
+    def __init__(self, config_path, cache_ttl, resolve_users, read_only=False, dump_dir=None,
+                 batch=None, batch_delay=None):
+        self.batch = batch or {"logoff": 50, "reset": 20}
+        self.batch_delay = batch_delay or {"logoff": 2.0, "reset": 10.0}
+        self.dump_dir = dump_dir
         self.read_only = read_only
         self.audit_path = os.path.join(os.path.dirname(os.path.abspath(config_path)), "horizon_sessions_audit.log")
         self.config_path = config_path
@@ -406,7 +587,7 @@ class AppState:
         verify = cfg.get("ca_bundle") or (not cfg.get("insecure"))
         client = HorizonClient(cfg["server"], cfg["username"], cfg["password"], cfg["domain"], verify=verify)
         client.login()  # raises on failure
-        cache = Cache(SessionCollector(client, resolve_users=self.resolve_users), self.cache_ttl)
+        cache = Cache(SessionCollector(client, resolve_users=self.resolve_users, dump_dir=self.dump_dir), self.cache_ttl)
         with self.lock:
             old = self.client
             self.client, self.cache = client, cache
@@ -473,11 +654,11 @@ th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;white-
 th{cursor:pointer;user-select:none;font-size:12px;color:var(--mut);position:sticky;top:0;background:var(--card)}
 th.sorted::after{content:attr(data-dir);margin-left:4px}
 tr:hover td{background:rgba(127,127,127,.08)}
-.d-red{color:var(--red);font-weight:600}.d-amb{color:var(--amb)}.s-CONNECTED{color:var(--grn)}
+.d-red{color:var(--red);font-weight:600}td[title]{cursor:help}.d-amb{color:var(--amb)}.s-CONNECTED{color:var(--grn)}
 .muted{color:var(--mut);font-size:12px}
 .wrap{overflow:auto;max-height:calc(100vh - 270px)}
 .actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;padding:8px 12px;background:var(--card);border:1px solid var(--line);border-radius:8px}
-button.danger{background:var(--red)}button.danger:disabled{opacity:.4;cursor:not-allowed}
+button.danger{background:var(--red)}button.reset{background:#8e24aa}button.danger:disabled{opacity:.4;cursor:not-allowed}
 td.cb,th.cb{width:28px;text-align:center;padding:4px}
 tr.sel td{background:rgba(11,107,203,.10)}
 .result{font-size:13px;white-space:pre-wrap}.ok{color:var(--grn)}.bad{color:var(--red)}
@@ -489,7 +670,11 @@ tr.sel td{background:rgba(11,107,203,.10)}
 </style></head><body>
 <header>
   <h1>Horizon sessions</h1>
-  <label>Logged on more than (days)<input id="days" type="number" min="0" step="1" style="width:90px"></label>
+  <label>Filter by<select id="by" title="What the day limit is measured on">
+    <option value="disconnected">Disconnected for</option>
+    <option value="last_connected">Since last connected</option>
+    <option value="logon">Since logon (Duration)</option></select></label>
+  <label>More than (days)<input id="days" type="number" min="0" step="1" style="width:80px"></label>
   <label>State<select id="state"><option>DISCONNECTED</option><option>CONNECTED</option><option>ALL</option></select></label>
   <label>Pool<select id="pool"><option value="">All pools</option></select></label>
   <label>Search<input id="q" placeholder="user, machine, client..." style="width:200px"></label>
@@ -508,6 +693,7 @@ tr.sel td{background:rgba(11,107,203,.10)}
     <button class="sec" id="selNone">Clear selection</button>
     <label class="chk" title="Without force, Horizon only logs off sessions that are not locked. Disconnected sessions are usually locked."><input type="checkbox" id="forced" checked> Forced logoff (also locked sessions)</label>
     <button class="danger" id="logoff" disabled>Log off selected</button>
+    <button class="danger reset" id="reset" disabled title="Hard power reset of the virtual machine (VDI desktops only)">Reset selected</button>
     <span class="result" id="result"></span>
   </div>
   <div class="wrap"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
@@ -537,14 +723,16 @@ tr.sel td{background:rgba(11,107,203,.10)}
 const COLS=[["user","User"],["machine","Machine"],["pool_id","Pool"],["farm","Farm"],["session_type","Type"],["state","State"],
 ["protocol","Protocol"],["client_name","Client"],["client_address","Client IP"],["client_type","Client OS"],["client_version","Client ver"],
 ["agent_version","Agent ver"],["gateway","Gateway"],["start_time","Logon (start)"],["last_connected_time","Last connected"],["duration_s","Duration"],
-["disconnected_time","Disconnected at"],["disconnected_for_s","Disconnected for"],["last_session_s","Last session"]];
-let data=[],sortKey="duration_s",sortDir=-1,timer=null,status=null;const sel=new Set();
+["disconnected_time","Disconnected at"],["disconnected_for_s","Disconnected for"],["pool_disc_timeout_min","Pool logoff after disc."],["last_session_s","Last session"]];
+const BY_KEY={disconnected:"disconnected_for_s",last_connected:"last_connected_time",logon:"duration_s"};
+let data=[],sortKey="disconnected_for_s",sortDir=-1,timer=null,status=null;const sel=new Set();
 const $=id=>document.getElementById(id);
-$("days").value=__DEFAULT_DAYS__;$("state").value="__DEFAULT_STATE__";
+$("days").value=__DEFAULT_DAYS__;$("state").value="__DEFAULT_STATE__";$("by").value="__DEFAULT_BY__";
+sortKey=BY_KEY[$("by").value];sortDir=sortKey==="last_connected_time"?1:-1;
 function dur(s){if(s==null)return"";const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
  return d?`${d}d ${String(h).padStart(2,"0")}h ${String(m).padStart(2,"0")}m`:`${h}h ${String(m).padStart(2,"0")}m`}
 function ts(ms){return ms?new Date(ms).toLocaleString():""}
-function fmt(k,v){if(k.endsWith("_s"))return dur(v);if(k.endsWith("_time"))return ts(v);return v??""}
+function fmt(k,v){if(k==="pool_disc_timeout_min")return v==null?"never":v===0?"immediately":dur(v*60);if(k.endsWith("_s"))return dur(v);if(k.endsWith("_time"))return ts(v);return v??""}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
 async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
   const j=await r.json().catch(()=>({error:"HTTP "+r.status}));if(!r.ok)throw new Error(j.error||("HTTP "+r.status));return j}
@@ -578,14 +766,17 @@ $("openLogin").onclick=e=>{e.preventDefault();openLogin()};
 
 async function load(force){
   if(!status||!status.connected){openLogin();return}
-  const p=new URLSearchParams({days:$("days").value||0,state:$("state").value});if(force)p.set("refresh","1");
+  const p=new URLSearchParams({days:$("days").value||0,state:$("state").value,by:$("by").value});if(force)p.set("refresh","1");
   $("reload").disabled=true;$("reload").textContent="Loading...";
   try{const r=await fetch("api/sessions?"+p);const j=await r.json();
     if(r.status===409){await refreshStatus();openLogin();return}
     data=j.sessions||[];const ids=new Set(data.map(r=>r.id));[...sel].forEach(id=>{if(!ids.has(id))sel.delete(id)});$("err").textContent=j.error?("Last refresh failed: "+j.error):"";
     $("ts").textContent=j.fetched_at?("Data from "+new Date(j.fetched_at*1000).toLocaleTimeString()+" | sessions in pod: "+j.total):"";
-    const pools=[...new Set(data.map(r=>r.pool_id).filter(Boolean))].sort(),cur=$("pool").value;
-    $("pool").innerHTML='<option value="">All pools</option>'+pools.map(p=>`<option>${esc(p)}</option>`).join("");$("pool").value=pools.includes(cur)?cur:"";
+    const cur=$("pool").value,shown={};data.forEach(r=>shown[r.pool_id]=(shown[r.pool_id]||0)+1);
+    const plist=(j.pools||[]).map(p=>p.name);Object.keys(shown).filter(p=>p&&!plist.includes(p)).forEach(p=>(j.pools=j.pools||[]).push({name:p,sessions:shown[p]}));
+    $("pool").innerHTML=`<option value="">All pools (${(j.pools||[]).length})</option>`+(j.pools||[]).map(p=>
+      `<option value="${esc(p.name)}">${esc(p.name)}${p.display_name&&p.display_name!==p.name?" - "+esc(p.display_name):""} (${shown[p.name]||0}/${p.sessions})${p.enabled===false?" [disabled]":""}</option>`).join("");
+    $("pool").value=(j.pools||[]).some(p=>p.name===cur)?cur:"";
     render();
   }catch(e){$("err").textContent="Request failed: "+e}
   finally{$("reload").disabled=false;$("reload").textContent="Reload from Horizon"}
@@ -602,11 +793,13 @@ function render(){
     COLS.map(([k,l])=>`<th data-k="${k}" class="${k===sortKey?"sorted":""}" data-dir="${sortDir<0?"\u25BC":"\u25B2"}">${l}</th>`).join("");
   $("body").innerHTML=rows.map(r=>`<tr class="${sel.has(r.id)?"sel":""}"><td class="cb"><input type="checkbox" data-id="${esc(r.id)}" ${sel.has(r.id)?"checked":""}></td>`+COLS.map(([k])=>{let c="",t="";
     if(k==="last_connected_time"&&r.reconnected)t=' title="Reconnected after logon"';
-    if(k==="duration_s"){const d=(r[k]||0)/86400;c=d>=2*Math.max(days,1)?"d-red":"d-amb"}
-    if(k==="state")c="s-"+r[k];return `<td class="${c}"${t}>${esc(fmt(k,r[k]))}${t?" \u21BB":""}</td>`}).join("")+"</tr>").join("");
+    const mk=$("by").value==="last_connected"?"since_last_connected_s":BY_KEY[$("by").value];
+    if(k===BY_KEY[$("by").value]){const d=(r[mk]||0)/86400;c=days>0&&d>=2*days?"d-red":"d-amb"}
+    if(k==="state")c="s-"+r[k];
+    if(k==="disconnected_for_s"&&r.overdue){c="d-red";t=' title="Disconnected longer than the pool logoff-after-disconnect timeout"'}return `<td class="${c}"${t}>${esc(fmt(k,r[k]))}${k==="last_connected_time"&&r.reconnected?" \u21BB":""}${k==="disconnected_for_s"&&r.overdue?" \u26A0":""}</td>`}).join("")+"</tr>").join("");
   const max=rows.length?Math.max(...rows.map(r=>r.duration_s||0)):0;
   $("stats").innerHTML=[["Sessions shown",rows.length],["Distinct users",new Set(rows.map(r=>r.user)).size],["Longest",dur(max)],
-    ["Pools",new Set(rows.map(r=>r.pool_id)).size]].map(([l,v])=>`<div class="stat"><b>${v}</b><span>${l}</span></div>`).join("");
+    ["Pools",new Set(rows.map(r=>r.pool_id)).size],["Over pool timeout \u26A0",rows.filter(r=>r.overdue).length]].map(([l,v])=>`<div class="stat"><b>${v}</b><span>${l}</span></div>`).join("");
   document.querySelectorAll("th[data-k]").forEach(th=>th.onclick=()=>{const k=th.dataset.k;sortDir=k===sortKey?-sortDir:-1;sortKey=k;render()});
   $("cbAll").onclick=e=>{rows.forEach(r=>e.target.checked?sel.add(r.id):sel.delete(r.id));render()};
   document.querySelectorAll("td.cb input").forEach(cb=>cb.onclick=()=>{cb.checked?sel.add(cb.dataset.id):sel.delete(cb.dataset.id);
@@ -616,50 +809,80 @@ function render(){
 function updateSel(){
   const ro=status&&status.read_only;
   $("actions").style.display=ro?"none":"flex";
-  $("selCount").textContent=sel.size+" selected";$("logoff").disabled=!sel.size;
+  $("selCount").textContent=sel.size+" selected";$("logoff").disabled=$("reset").disabled=!sel.size;
   $("logoff").textContent=sel.size?`Log off selected (${sel.size})`:"Log off selected";
+  $("reset").textContent=sel.size?`Reset selected (${sel.size})`:"Reset selected";
 }
 $("selAll").onclick=()=>{view().forEach(r=>sel.add(r.id));render()};
 $("selNone").onclick=()=>{sel.clear();render()};
-$("logoff").onclick=async()=>{
+async function runAction(action){
   const rows=data.filter(r=>sel.has(r.id));if(!rows.length)return;
-  const forced=$("forced").checked,conn=rows.filter(r=>r.state==="CONNECTED").length;
-  let msg=`Log off ${rows.length} session(s)${forced?" (FORCED)":""}?\n\n`+rows.slice(0,15).map(r=>`${r.user}  |  ${r.machine}  |  ${r.state}`).join("\n")+
-    (rows.length>15?`\n... and ${rows.length-15} more`:"")+(conn?`\n\nWARNING: ${conn} of them are CONNECTED - users will lose unsaved work.`:"");
+  const isReset=action==="reset",forced=$("forced").checked,conn=rows.filter(r=>r.state==="CONNECTED").length;
+  const skip=isReset?rows.filter(r=>!r.resettable).length:0;
+  const what=isReset?"RESET the virtual machine(s) of":`Log off${forced?" (FORCED)":""}`;
+  let msg=`${what} ${rows.length} session(s)?\n\n`+rows.slice(0,15).map(r=>`${r.user}  |  ${r.machine}  |  ${r.state}`).join("\n")+
+    (rows.length>15?`\n... and ${rows.length-15} more`:"")+
+    (isReset?"\n\nReset = hard power reset of the VM, like pressing the reset button. Unsaved work is lost and the session ends.":"")+
+    (skip?`\n${skip} RDS/application session(s) will be skipped (reset works only for VDI desktops).`:"")+
+    (conn?`\n\nWARNING: ${conn} of them are CONNECTED - users will lose unsaved work.`:"");
   if(!confirm(msg))return;
-  if(rows.length>10||conn){const t=prompt(`Type ${rows.length} to confirm logoff of ${rows.length} session(s):`);if(t===null||t.trim()!==String(rows.length))return}
-  $("logoff").disabled=true;$("result").className="result";$("result").textContent="Logging off...";
-  try{const j=await post("api/logoff",{ids:rows.map(r=>r.id),forced});
+  if(isReset||rows.length>10||conn){const t=prompt(`Type ${rows.length} to confirm ${action} of ${rows.length} session(s):`);if(t===null||t.trim()!==String(rows.length))return}
+  $("logoff").disabled=$("reset").disabled=true;$("result").className="result";$("result").textContent=(isReset?"Resetting":"Logging off")+"...";
+  try{const j=await post("api/action",{action,ids:rows.map(r=>r.id),forced});
     const bad=j.results.filter(x=>!x.ok);
     $("result").className="result "+(bad.length?"bad":"ok");
-    $("result").textContent=`Logoff sent: ${j.results.length-bad.length} OK, ${bad.length} failed.`+
+    $("result").textContent=`${isReset?"Reset":"Logoff"} sent: ${j.results.length-bad.length} OK, ${bad.length} failed.`+
       (bad.length?"\n"+bad.slice(0,10).map(x=>`${x.user} @ ${x.machine}: ${x.error}`).join("\n"):"");
-    bad.length?bad.forEach(x=>sel.add(x.id)):sel.clear();rows.filter(r=>!bad.some(b=>b.id===r.id)).forEach(r=>sel.delete(r.id));
-    setTimeout(()=>load(true),3000);
-  }catch(e){$("result").className="result bad";$("result").textContent="Logoff failed: "+e.message}
+    sel.clear();bad.forEach(x=>sel.add(x.id));
+    const accepted=j.results.filter(x=>x.ok);
+    if(accepted.length)verify(action,accepted,$("result").textContent);
+  }catch(e){$("result").className="result bad";$("result").textContent=`${isReset?"Reset":"Logoff"} failed: `+e.message}
   updateSel();
-};
+}
+// Horizon only accepts the request; poll until the sessions are really gone
+async function verify(action,items,head){
+  const ids=items.map(x=>x.id),max=action==="reset"?40:24;   // ~10 / 6 minutes at 15 s
+  for(let i=1;i<=max;i++){
+    await new Promise(r=>setTimeout(r,15000));
+    let j;try{j=await post("api/verify",{ids})}catch(e){continue}
+    const rem=Object.keys(j.remaining),done=ids.length-rem.length;
+    $("result").className="result "+(rem.length?"":"ok");
+    $("result").textContent=`${head}\nVerification ${i}/${max}: ${done}/${ids.length} session(s) gone`+
+      (rem.length?`, ${rem.length} still present (${[...new Set(Object.values(j.remaining))].join(", ")})`:" - done.");
+    if(!rem.length){load(true);return}
+  }
+  const j=await post("api/verify",{ids}).catch(()=>({remaining:{}}));const rem=Object.keys(j.remaining||{});
+  rem.forEach(id=>sel.add(id));load(true);
+  const byId=Object.fromEntries(items.map(x=>[x.id,x]));
+  $("result").className="result bad";
+  $("result").textContent=`${head}\nAfter waiting, ${rem.length} of ${ids.length} session(s) still exist - they are selected again so you can retry:\n`+
+    rem.slice(0,10).map(id=>`${byId[id].user} @ ${byId[id].machine} (${j.remaining[id]})`).join("\n")+(rem.length>10?"\n...":"");
+}
+$("logoff").onclick=()=>runAction("logoff");
+$("reset").onclick=()=>runAction("reset");
 function csv(){
   const rows=view(),lines=[COLS.map(c=>c[1]).join(";")].concat(rows.map(r=>COLS.map(([k])=>'"'+String(fmt(k,r[k])).replace(/"/g,'""')+'"').join(";")));
   const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+lines.join("\n")],{type:"text/csv"}));
   a.download="horizon_sessions_"+new Date().toISOString().slice(0,10)+".csv";a.click();
 }
 $("reload").onclick=()=>load(true);$("csv").onclick=csv;
-$("days").onchange=$("state").onchange=()=>load(false);$("q").oninput=$("pool").onchange=render;
+$("days").onchange=$("state").onchange=()=>load(false);
+$("by").onchange=()=>{sortKey=BY_KEY[$("by").value];sortDir=sortKey==="last_connected_time"?1:-1;load(false)};$("q").oninput=$("pool").onchange=render;
 $("auto").onchange=()=>{clearInterval(timer);const s=+$("auto").value;if(s)timer=setInterval(()=>load(true),s*1000)};
 refreshStatus().then(()=>load(false));
 </script></body></html>"""
 
 
-def make_handler(app, default_days, default_state, web_user, web_password):
+def make_handler(app, default_days, default_state, default_by, web_user, web_password):
     page = (HTML_PAGE.replace("__DEFAULT_DAYS__", str(int(default_days)))
-                     .replace("__DEFAULT_STATE__", default_state)).encode("utf-8")
+                     .replace("__DEFAULT_STATE__", default_state)
+                     .replace("__DEFAULT_BY__", default_by)).encode("utf-8")
     expected = None
     if web_user:
         expected = "Basic " + base64.b64encode(f"{web_user}:{web_password}".encode()).decode()
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "HorizonSessions/3.0"
+        server_version = "HorizonSessions/4.0"
 
         def log_message(self, fmt, *args):
             sys.stderr.write(f"{Fore.BLUE}[web]{Style.RESET_ALL} {self.address_string()} {fmt % args}\n")
@@ -709,8 +932,12 @@ def make_handler(app, default_days, default_state, web_user, web_password):
                 state = qs.get("state", [default_state])[0].upper()
                 if state not in ("DISCONNECTED", "CONNECTED", "ALL"):
                     state = default_state
+                by = qs.get("by", [default_by])[0]
+                if by not in FILTER_BY:
+                    by = default_by
                 rows, fetched_at, error = cache.get(force=qs.get("refresh", ["0"])[0] == "1")
-                return self._send(200, {"sessions": filter_rows(rows, days, state),
+                return self._send(200, {"sessions": filter_rows(rows, days, state, by),
+                                        "pools": cache.collector.pool_info,
                                         "total": len(rows), "fetched_at": fetched_at, "error": error})
             self._send(404, {"error": "Not found"})
 
@@ -755,7 +982,10 @@ def make_handler(app, default_days, default_state, web_user, web_password):
                         return self._send(200, {"ok": True, "warning": f"Connected, but saving failed: {e}"})
                 return self._send(200, {"ok": True})
 
-            if path == "/api/logoff":
+            if path in ("/api/action", "/api/logoff"):
+                action = body.get("action", "logoff") if path == "/api/action" else "logoff"
+                if action not in ("logoff", "reset"):
+                    return self._send(400, {"error": "action must be logoff or reset"})
                 if app.read_only:
                     return self._send(403, {"error": "Started with --read-only"})
                 with app.lock:
@@ -765,31 +995,62 @@ def make_handler(app, default_days, default_state, web_user, web_password):
                 ids = body.get("ids")
                 if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
                     return self._send(400, {"error": "ids must be a non-empty list of session ids"})
+                ids = list(dict.fromkeys(ids))
                 known = {r["id"]: r for r in cache.rows}
                 unknown = [i for i in ids if i not in known]
                 if unknown:
                     return self._send(400, {"error": f"{len(unknown)} unknown session id(s); reload the data first"})
-                forced = bool(body.get("forced", True))
-                actor = f"web_user={web_user or '-'} ip={self.client_address[0]} horizon={who.get('domain')}\\{who.get('username')}"
-                print(f"{Fore.MAGENTA}LOGOFF {'FORCED ' if forced else ''}{len(ids)} session(s) by {actor}{Style.RESET_ALL}")
-                try:
-                    raw = client.logoff_sessions(ids, forced=forced)
-                except Exception as e:
-                    app.audit(f"LOGOFF_ERROR forced={forced} count={len(ids)} {actor} error={e}")
-                    return self._send(502, {"error": str(e)})
-                by_id = {x.get("id"): x for x in raw if isinstance(x, dict)}
-                results = []
-                for sid in ids:
-                    r, x = known[sid], by_id.get(sid, {})
-                    code = x.get("status_code", 200 if not by_id else None)
-                    ok = code is not None and 200 <= int(code) < 300
-                    err = "; ".join(x.get("error_messages") or []) or ("" if ok else f"status {code}")
-                    results.append({"id": sid, "ok": ok, "error": err, "user": r["user"], "machine": r["machine"]})
-                    app.audit(f"LOGOFF forced={forced} result={'OK' if ok else 'FAIL'} user={r['user']} "
-                              f"machine={r['machine']} pool={r['pool_id']} state={r['state']} session={sid} "
-                              f"{actor}{' error=' + err if err else ''}")
+                forced = bool(body.get("forced", True)) if action == "logoff" else None
+                actor = (f"web_user={web_user or '-'} ip={self.client_address[0]} "
+                         f"horizon={who.get('domain')}\\{who.get('username')}")
+                tag = action.upper() + (" FORCED" if forced else "")
+
+                results, send = [], []
+                for sid in ids:  # reset is only possible for VDI desktop sessions (VM in vCenter)
+                    if action == "reset" and not known[sid].get("resettable"):
+                        r = known[sid]
+                        err = "Reset not supported for RDS/application sessions"
+                        results.append({"id": sid, "ok": False, "error": err, "user": r["user"], "machine": r["machine"]})
+                        app.audit(f"{tag} result=SKIPPED user={r['user']} machine={r['machine']} session={sid} {actor} error={err}")
+                    else:
+                        send.append(sid)
+
+                print(f"{Fore.MAGENTA}{tag} {len(send)} session(s) by {actor}{Style.RESET_ALL}")
+                if send:
+                    try:
+                        raw = client.session_action(action, send, forced=bool(forced),
+                                                    batch=app.batch[action], delay=app.batch_delay[action])
+                    except Exception as e:
+                        app.audit(f"{tag}_ERROR count={len(send)} {actor} error={e}")
+                        return self._send(502, {"error": str(e)})
+                    by_id = {x.get("id"): x for x in raw if isinstance(x, dict)}
+                    for sid in send:
+                        r, x = known[sid], by_id.get(sid, {})
+                        code = x.get("status_code", 200 if not by_id else None)
+                        ok = code is not None and 200 <= int(code) < 300
+                        err = "; ".join(x.get("error_messages") or []) or (
+                            "" if ok else ("no result for this id in Horizon response" if code is None else f"status {code}"))
+                        results.append({"id": sid, "ok": ok, "error": err, "user": r["user"], "machine": r["machine"]})
+                        app.audit(f"{tag} result={'OK' if ok else 'FAIL'} user={r['user']} machine={r['machine']} "
+                                  f"pool={r['pool_id']} state={r['state']} session={sid} {actor}"
+                                  f"{' error=' + err if err else ''}")
                 invalidate(cache)
-                return self._send(200, {"results": results})
+                return self._send(200, {"action": action, "results": results})
+
+            if path == "/api/verify":
+                with app.lock:
+                    client, cache = app.client, app.cache
+                if not client:
+                    return self._send(409, {"error": "Not connected"})
+                ids = body.get("ids") or []
+                try:
+                    states = client.session_states()
+                except Exception as e:
+                    return self._send(502, {"error": str(e)})
+                remaining = {i: states[i] for i in ids if i in states}
+                if not remaining:
+                    invalidate(cache)
+                return self._send(200, {"remaining": remaining, "checked": len(ids)})
 
             if path == "/api/disconnect":
                 app.disconnect()
@@ -853,11 +1114,27 @@ def parse_args():
     p = argparse.ArgumentParser(description="Omnissa Horizon session report with web UI (read-only).")
     p.add_argument("--config", default=os.path.join(os.getcwd(), "horizon_sessions.json"),
                    help="Saved settings file (default: ./horizon_sessions.json in the start directory)")
-    p.add_argument("--read-only", action="store_true", help="Disable the logoff action in the web UI")
+    p.add_argument("--read-only", action="store_true", help="Disable logoff/reset actions in the web UI")
+    a = p.add_argument_group("Bulk actions")
+    a.add_argument("--logoff-batch", type=int, default=50, help="Sessions per logoff API call (default 50)")
+    a.add_argument("--logoff-delay", type=float, default=2, help="Seconds between logoff batches (default 2)")
+    a.add_argument("--reset-batch", type=int, default=20, help="Sessions per reset API call (default 20)")
+    a.add_argument("--reset-delay", type=float, default=10, help="Seconds between reset batches (default 10)")
+    d = p.add_argument_group("Troubleshooting")
+    d.add_argument("--debug", action="store_true",
+                   help="Print every Horizon API call (method, URL, status, time, size) to the console")
+    d.add_argument("--debug-body", action="store_true",
+                   help="Like --debug, plus request/response bodies and headers (secrets redacted)")
+    d.add_argument("--debug-max", type=int, default=2000, help="Max characters of a body to print (default 2000)")
+    d.add_argument("--debug-file", help="Also append debug lines to this file")
+    d.add_argument("--dump-dir", help="Write full raw API responses (sessions, machines, pools, farms) as JSON here")
     p.add_argument("--no-user-lookup", action="store_true", help="Show user SIDs instead of names (faster)")
 
     f = p.add_argument_group("Filter defaults")
-    f.add_argument("--days", type=float, default=7, help="Sessions logged on more than N days ago (default 7)")
+    f.add_argument("--days", type=float, default=7, help="Only sessions older than N days (default 7, 0 = all)")
+    f.add_argument("--filter-by", default="disconnected", choices=list(FILTER_BY),
+                   help="What --days is measured on: disconnected = time since disconnect (default), "
+                        "last_connected = time since last (re)connect, logon = time since original logon")
     f.add_argument("--state", default="DISCONNECTED", choices=["DISCONNECTED", "CONNECTED", "ALL"])
 
     w = p.add_argument_group("Web server")
@@ -876,7 +1153,15 @@ def parse_args():
 
 def main():
     args = parse_args()
-    app = AppState(args.config, args.cache_ttl, resolve_users=not args.no_user_lookup, read_only=args.read_only)
+    DEBUG["level"] = 2 if args.debug_body else (1 if args.debug else 0)
+    DEBUG["max"], DEBUG["file"] = args.debug_max, args.debug_file
+    if DEBUG["level"]:
+        print(f"{Fore.BLUE}API debug enabled (level {DEBUG['level']})"
+              f"{' -> ' + args.debug_file if args.debug_file else ''}{Style.RESET_ALL}")
+    app = AppState(args.config, args.cache_ttl, resolve_users=not args.no_user_lookup, read_only=args.read_only,
+                   dump_dir=args.dump_dir,
+                   batch={"logoff": args.logoff_batch, "reset": args.reset_batch},
+                   batch_delay={"logoff": args.logoff_delay, "reset": args.reset_delay})
 
     saved = load_config(args.config)
     if saved.get("server") and saved.get("username"):
@@ -898,13 +1183,13 @@ def main():
         app.disconnect()
         if err:
             sys.exit(f"{Fore.RED}{err}{Style.RESET_ALL}")
-        print_console(filter_rows(rows, args.days, args.state), args.days, args.state)
+        print_console(filter_rows(rows, args.days, args.state, args.filter_by), args.days, args.state, args.filter_by)
         return
 
     if app.cache:  # show the console report on start too
         rows, _, err = app.cache.get(force=True)
         if not err:
-            print_console(filter_rows(rows, args.days, args.state), args.days, args.state)
+            print_console(filter_rows(rows, args.days, args.state, args.filter_by), args.days, args.state, args.filter_by)
 
     if args.web_user and not args.web_password:
         args.web_password = getpass.getpass("Web UI password: ")
@@ -913,7 +1198,7 @@ def main():
               f"the port can see session data and change the Horizon connection.{Style.RESET_ALL}")
 
     httpd = ThreadingHTTPServer((args.listen, args.port),
-                                make_handler(app, args.days, args.state, args.web_user, args.web_password))
+                                make_handler(app, args.days, args.state, args.filter_by, args.web_user, args.web_password))
     scheme = "http"
     if not args.http:
         if args.cert:
