@@ -30,8 +30,17 @@
         inside the container and the root folder (Profile / ODFC) are checked, then the copy is
         detached and deleted. The original file is never attached nor modified.
 
+      - optional -Repair (implies -DeepScan): containers with file-system errors are repaired on a
+        local copy (Repair-Volume -OfflineScanAndFix, fallback chkdsk /f), the copy is re-scanned and
+        structurally verified, and only then swapped with the original. The original is kept as
+        <container>.<timestamp>.bak next to it; a failed swap is rolled back. With -CloudCache all
+        replicas of a container are replaced with the same repaired copy; if a healthy replica exists,
+        nothing is repaired (restore from the healthy replica instead). Containers that are in use,
+        recently modified, locked by Cloud Cache (.lock) or structurally damaged are not touched.
+        -WhatIf shows what would be repaired; confirmation is requested unless -Force is used.
+
     Output: HTML report + CSV report (and objects with -PassThru).
-    Exit code: 0 = all OK, 1 = warnings found, 2 = errors found.
+    Exit code: 0 = all OK, 1 = warnings found or containers repaired, 2 = errors found.
 
 .PARAMETER Path
     One or more locations to scan: local path, mapped drive (Z:\Profiles) or UNC (\\server\share\Profiles).
@@ -45,8 +54,25 @@
     Additionally copy each container (not in use, structurally OK) to -WorkFolder, attach the copy
     and scan its file system. Requires local administrator rights. Slow - plan for it.
 
+.PARAMETER Repair
+    Repair file-system errors found by the deep scan (implies -DeepScan). The repair runs on a local
+    copy; only a verified, repaired copy replaces the original, the original is kept as
+    <container>.<timestamp>.bak next to it. Containers with structural damage (truncated file,
+    corrupt BAT/headers) are NOT repaired - restore them from a replica or backup.
+    Supports -WhatIf (show what would be repaired) and asks for confirmation unless -Force is used.
+
+.PARAMETER Force
+    Repair without the interactive confirmation (needed for scheduled / non-interactive runs).
+
+.PARAMETER RepairMinIdleMinutes
+    Repair only containers not modified for at least this many minutes. Default 30.
+
+.PARAMETER IgnoreLockFile
+    Repair even if a Cloud Cache lock file (<container>.lock) exists next to the container.
+    By default such containers are skipped because a session may be active.
+
 .PARAMETER WorkFolder
-    Local folder used for the deep-scan copies. Default: $env:TEMP\FSLogixHealthCheck
+    Local folder used for the deep-scan and repair copies. Default: $env:TEMP\FSLogixHealthCheck
 
 .PARAMETER ReportFolder
     Where the reports are written. Default: .\FSLogixReports next to the script.
@@ -78,6 +104,12 @@
 .EXAMPLE
     .\Test-FSLogixContainers.ps1 -Path Z:\Profiles -DeepScan -WorkFolder E:\Temp\FslScan
 
+.EXAMPLE
+    .\Test-FSLogixContainers.ps1 -Path \\fs01\FSLogix$,\\fs02\FSLogix$ -CloudCache -Repair -WhatIf
+
+.EXAMPLE
+    .\Test-FSLogixContainers.ps1 -Path \\fs01\FSLogix$,\\fs02\FSLogix$ -CloudCache -Repair -WorkFolder E:\Temp\FslScan
+
 .NOTES
     - Run under an account that can READ the container files (share + NTFS). FSLogix shares are
       usually locked down with CREATOR OWNER permissions, so use an admin account with explicit read.
@@ -90,7 +122,7 @@
     - CreationTime reflects when the file was created in that location (a copy / migration /
       Cloud Cache rehydration resets it).
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateNotNullOrEmpty()]
@@ -99,6 +131,15 @@ param(
     [switch]$CloudCache,
 
     [switch]$DeepScan,
+
+    [switch]$Repair,
+
+    [switch]$Force,
+
+    [ValidateRange(0, 100000)]
+    [int]$RepairMinIdleMinutes = 30,
+
+    [switch]$IgnoreLockFile,
 
     [string]$WorkFolder = (Join-Path -Path $env:TEMP -ChildPath 'FSLogixHealthCheck'),
 
@@ -706,6 +747,11 @@ function New-ContainerRecord {
         FileSystem        = ''
         FreeSpacePercent  = $null
         CompanionFiles    = ''
+        HasLockFile       = $false
+        FsRepairable      = $false
+        Repair            = 'NotRequested'
+        BackupFile        = ''
+        FsErrors          = New-Object 'System.Collections.Generic.List[string]'
         Errors            = New-Object 'System.Collections.Generic.List[string]'
         Warnings          = New-Object 'System.Collections.Generic.List[string]'
         Notes             = New-Object 'System.Collections.Generic.List[string]'
@@ -780,6 +826,102 @@ function Invoke-StructureCheck {
     }
 }
 
+function Test-WorkSpace {
+    param([string]$WorkFolder, [long]$Bytes)
+    $drive = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($WorkFolder))
+    return ($drive.AvailableFreeSpace -ge ($Bytes * 1.1 + 1GB))
+}
+
+function Get-ImageVolumes {
+    # Waits until an attached image (always a WORK COPY) surfaces as a disk and returns its data volumes.
+    # FSLogix containers carry the "no default drive letter" partition attribute, so a temporary drive
+    # letter is assigned to the copy (needed for the CHKDSK fallback and the folder check).
+    param([string]$ImagePath)
+    $disk = $null
+    for ($i = 0; $i -lt 30 -and -not $disk; $i++) {
+        $img = Get-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue
+        if ($img -and $img.Attached -and $null -ne $img.Number) {
+            $disk = Get-Disk -Number $img.Number -ErrorAction SilentlyContinue
+        }
+        if (-not $disk) { Start-Sleep -Milliseconds 500 }
+    }
+    if (-not $disk) { return [pscustomobject]@{ Disk = $null; Volumes = @() } }
+    Start-Sleep -Seconds 2
+
+    $parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue | Where-Object { $_.Type -ne 'Reserved' })
+    foreach ($part in $parts) {
+        if (-not $part.DriveLetter -or $part.DriveLetter -eq [char]0) {
+            try { $part | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction Stop } catch { }
+        }
+    }
+    if ($parts.Count -gt 0) { Start-Sleep -Seconds 1 }
+    $vols = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue |
+              Where-Object { $_.Type -ne 'Reserved' } |
+              Get-Volume -ErrorAction SilentlyContinue |
+              Where-Object { $_.Size -gt 0 })
+    return [pscustomobject]@{ Disk = $disk; Volumes = $vols }
+}
+
+function Get-VolumeTarget {
+    # Drive letter if present, otherwise the volume GUID path (both are accepted by chkdsk).
+    param($Volume)
+    if ($Volume.DriveLetter -and $Volume.DriveLetter -ne [char]0) { return "$($Volume.DriveLetter):" }
+    if ($Volume.Path) { return $Volume.Path.TrimEnd('\') }
+    return $null
+}
+
+function Test-VolumeFileSystem {
+    # Read-only file system scan. Returns Ran / Clean / Detail.
+    param($Volume)
+    $rvError = $null
+    try {
+        $res = [string]($Volume | Repair-Volume -Scan -ErrorAction Stop)
+        return [pscustomobject]@{ Ran = $true; Clean = ($res -eq 'NoErrorsFound'); Detail = "Repair-Volume -Scan: $res" }
+    }
+    catch {
+        $rvError = (Get-InnermostException $_.Exception).Message
+    }
+    $target = Get-VolumeTarget -Volume $Volume
+    if ($target) {
+        $out = & chkdsk.exe $target 2>&1
+        $code = $LASTEXITCODE
+        $tail = (@($out | Where-Object { "$_".Trim() }) | Select-Object -Last 3) -join ' | '
+        if ($code -eq 0) { return [pscustomobject]@{ Ran = $true; Clean = $true; Detail = 'CHKDSK (read-only): no problems' } }
+        if ($code -eq 2) { return [pscustomobject]@{ Ran = $true; Clean = $true; Detail = 'CHKDSK (read-only): minor cleanup suggested (exit code 2)' } }
+        return [pscustomobject]@{ Ran = $true; Clean = $false; Detail = "CHKDSK (read-only) exit code ${code}: $tail" }
+    }
+    return [pscustomobject]@{ Ran = $false; Clean = $false; Detail = "Repair-Volume failed ($rvError) and the volume has no drive letter / path for CHKDSK" }
+}
+
+function Repair-VolumeFileSystem {
+    # Offline repair of a volume of a WORK COPY. Returns a short description of what was run.
+    param($Volume)
+    $rvError = $null
+    try {
+        $res = [string]($Volume | Repair-Volume -OfflineScanAndFix -ErrorAction Stop)
+        return "Repair-Volume -OfflineScanAndFix: $res"
+    }
+    catch {
+        $rvError = (Get-InnermostException $_.Exception).Message
+    }
+    $target = Get-VolumeTarget -Volume $Volume
+    if (-not $target) { throw "Repair-Volume failed ($rvError) and the volume has no drive letter / path for CHKDSK." }
+    # /X forces the dismount of the copy's volume; 'N' answers a possible "schedule at restart" prompt.
+    $out = 'N' | & chkdsk.exe $target /f /x 2>&1
+    $code = $LASTEXITCODE
+    $tail = (@($out | Where-Object { "$_".Trim() }) | Select-Object -Last 2) -join ' | '
+    return "Repair-Volume failed ($rvError); CHKDSK /F exit code ${code}: $tail"
+}
+
+function Remove-WorkCopy {
+    param([string]$ImagePath, [bool]$Attached)
+    if ($Attached) { Dismount-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue | Out-Null }
+    for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $ImagePath); $i++) {
+        try { Remove-Item -LiteralPath $ImagePath -Force -ErrorAction Stop } catch { Start-Sleep -Seconds 1 }
+    }
+    if (Test-Path -LiteralPath $ImagePath) { Write-Warning "Could not delete the work copy $ImagePath - delete it manually." }
+}
+
 function Invoke-DeepScan {
     param($Record, [string]$WorkFolder, [int]$MinFreeSpacePercent)
 
@@ -794,11 +936,10 @@ function Invoke-DeepScan {
         return
     }
 
-    $copy = Join-Path -Path $WorkFolder -ChildPath ('{0}_{1}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)), $Record.FileName)
+    $copy = Join-Path -Path $WorkFolder -ChildPath ('scan_{0}_{1}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)), $Record.FileName)
     $attached = $false
     try {
-        $drive = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($WorkFolder))
-        if ($drive.AvailableFreeSpace -lt ($Record.FileSizeBytes * 1.1 + 1GB)) {
+        if (-not (Test-WorkSpace -WorkFolder $WorkFolder -Bytes $Record.FileSizeBytes)) {
             $Record.DeepScan = 'Skipped'
             $Record.Notes.Add('Deep scan skipped - not enough free space in the work folder.')
             return
@@ -816,38 +957,25 @@ function Invoke-DeepScan {
             return
         }
 
-        $disk = $null
-        for ($i = 0; $i -lt 30 -and -not $disk; $i++) {
-            $img = Get-DiskImage -ImagePath $copy -ErrorAction SilentlyContinue
-            if ($img -and $img.Attached -and $null -ne $img.Number) {
-                $disk = Get-Disk -Number $img.Number -ErrorAction SilentlyContinue
-            }
-            if (-not $disk) { Start-Sleep -Milliseconds 500 }
-        }
-        if (-not $disk) {
+        $img = Get-ImageVolumes -ImagePath $copy
+        if (-not $img.Disk) {
             $Record.DeepScan = 'Failed'
             $Record.Warnings.Add('Deep scan: disk image attached but no disk object appeared in time.')
             return
         }
-        Start-Sleep -Seconds 2   # give the volume manager time to surface volumes / drive letters
-
-        $volumes = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue |
-                     Where-Object { $_.Type -ne 'Reserved' } |
-                     Get-Volume -ErrorAction SilentlyContinue |
-                     Where-Object { $_.Size -gt 0 })
-        if ($volumes.Count -eq 0) {
+        if ($img.Volumes.Count -eq 0) {
             $Record.DeepScan = 'Failed'
             $Record.Errors.Add('Deep scan: no partition / volume found inside the container (partition table damaged or disk never formatted).')
             return
         }
 
         $failed = $false
-        foreach ($vol in $volumes) {
+        foreach ($vol in $img.Volumes) {
             $fsType = [string]$vol.FileSystemType
             $Record.FileSystem = $fsType
             if (-not $fsType -or $fsType -in 'Unknown', 'RAW') {
                 $failed = $true
-                $Record.Errors.Add('Deep scan: file system is RAW / not recognized - the volume inside the container is corrupt.')
+                $Record.Errors.Add('Deep scan: file system is RAW / not recognized - the volume inside the container is corrupt (not repairable by this script, restore from replica or backup).')
                 continue
             }
 
@@ -857,42 +985,28 @@ function Invoke-DeepScan {
                     $Record.Warnings.Add(("Only {0} % free space inside the container ({1} GB of {2} GB) - the profile may run full." -f $Record.FreeSpacePercent, (Format-GB $vol.SizeRemaining), (Format-GB $vol.Size)))
                 }
             }
-            if ([string]$vol.HealthStatus -notin '', 'Healthy', '0') {
-                $Record.Warnings.Add("Deep scan: volume health status is '$($vol.HealthStatus)'.")
-            }
 
-            # File system scan (online, read-only scan of the attached copy)
-            $scanResult = $null
-            try {
-                $scanResult = [string]($vol | Repair-Volume -Scan -ErrorAction Stop)
-            }
-            catch {
-                $scanResult = $null
-            }
-            if ($scanResult) {
-                if ($scanResult -ne 'NoErrorsFound') {
-                    $failed = $true
-                    $Record.Errors.Add("Deep scan: file system scan result '$scanResult' - file system inconsistencies found (repair with chkdsk /f on an attached copy or restore).")
+            $fs = Test-VolumeFileSystem -Volume $vol
+            if (-not $fs.Ran) {
+                $Record.Warnings.Add("Deep scan: file system scan could not be run - $($fs.Detail).")
+                if ([string]$vol.HealthStatus -notin '', 'Healthy', '0') {
+                    $Record.Warnings.Add("Deep scan: NTFS reports the volume health as '$($vol.HealthStatus)' (the volume is flagged as needing a scan / repair).")
                 }
             }
-            elseif ($vol.DriveLetter) {
-                $out = & chkdsk.exe "$($vol.DriveLetter):" 2>&1
-                $code = $LASTEXITCODE
-                if ($code -eq 3 -or $code -eq 1) {
-                    $failed = $true
-                    $tail = (@($out | Where-Object { "$_".Trim() }) | Select-Object -Last 3) -join ' | '
-                    $Record.Errors.Add("Deep scan: CHKDSK reported file system errors (exit code $code): $tail")
-                }
-                elseif ($code -eq 2) {
-                    $Record.Notes.Add('Deep scan: CHKDSK suggests minor cleanup (exit code 2), no errors.')
-                }
+            elseif (-not $fs.Clean) {
+                $failed = $true
+                $msg = "Deep scan: file system inconsistencies found ($($fs.Detail)) - repairable with -Repair or chkdsk /f on an attached copy."
+                $Record.Errors.Add($msg)
+                $Record.FsErrors.Add($msg)
+                $Record.FsRepairable = $true
             }
             else {
-                $Record.Notes.Add('Deep scan: file system scan could not be run (no drive letter, Repair-Volume failed).')
+                $Record.Notes.Add("Deep scan: $($fs.Detail).")
             }
 
             # Expected root folder
-            $volRoot = if ($vol.DriveLetter) { "$($vol.DriveLetter):\" } else { $vol.Path }
+            $volRoot = $null
+            if ($vol.DriveLetter -and $vol.DriveLetter -ne [char]0) { $volRoot = "$($vol.DriveLetter):\" } elseif ($vol.Path) { $volRoot = $vol.Path }
             $expected = $null
             if ($Record.ContainerType -eq 'Profile') { $expected = 'Profile' }
             elseif ($Record.ContainerType -eq 'Office (ODFC)') { $expected = 'ODFC' }
@@ -909,21 +1023,204 @@ function Invoke-DeepScan {
         $Record.Warnings.Add("Deep scan could not be completed: $((Get-InnermostException $_.Exception).Message)")
     }
     finally {
-        if ($attached) {
-            Dismount-DiskImage -ImagePath $copy -ErrorAction SilentlyContinue | Out-Null
+        Remove-WorkCopy -ImagePath $copy -Attached $attached
+    }
+}
+
+#---------- Repair ----------
+function Set-RepairResult {
+    param([object[]]$Targets, [string]$State, [string]$Message, [switch]$AsError)
+    foreach ($t in $Targets) {
+        if ($t.Repair -eq 'Repaired') { continue }
+        $t.Repair = $State
+        if ($Message) {
+            if ($AsError) { $t.Errors.Add($Message) } else { $t.Notes.Add($Message) }
         }
-        for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $copy); $i++) {
-            try { Remove-Item -LiteralPath $copy -Force -ErrorAction Stop } catch { Start-Sleep -Seconds 1 }
+    }
+}
+
+function Get-RepairBlocker {
+    # Returns $null when the container may be replaced right now, otherwise the reason why not.
+    param($Record, [int]$MinIdleMinutes, [bool]$IgnoreLockFile)
+    if (-not (Test-Path -LiteralPath $Record.FullName)) { return 'the file no longer exists' }
+    $fi = Get-Item -LiteralPath $Record.FullName -Force
+    if ([math]::Abs(($fi.LastWriteTime - $Record.LastModified).TotalSeconds) -gt 2 -or $fi.Length -ne $Record.FileSizeBytes) {
+        return 'the file changed since the scan (user logged on?)'
+    }
+    if (((Get-Date) - $fi.LastWriteTime).TotalMinutes -lt $MinIdleMinutes) {
+        return "the file was modified less than $MinIdleMinutes minutes ago"
+    }
+    if (-not $IgnoreLockFile -and (Test-Path -LiteralPath ($Record.FullName + '.lock'))) {
+        return 'a Cloud Cache lock file (.lock) exists - a session may be active (use -IgnoreLockFile only if you are sure the user is logged off)'
+    }
+    $use = Test-FileInUse -LiteralPath $Record.FullName
+    if ($use -ne 'No') { return "the file is in use / not accessible ($use)" }
+    return $null
+}
+
+function Set-RepairedContainer {
+    # Replaces one container with the repaired work copy. Original is kept as backup; rollback on failure.
+    param($Target, [string]$RepairedImage, [string]$Stamp, [string]$Detail, $SourceRecord)
+
+    $orig = $Target.FullName
+    $tmp = "$orig.repair-tmp"
+    $backup = "$orig.$Stamp.bak"
+    $before = 'size {0} GB, last modified {1}' -f (Format-GB $Target.FileSizeBytes), $Target.LastModified.ToString('yyyy-MM-dd HH:mm:ss')
+    try {
+        # 1. upload the repaired copy next to the original under a temporary name (original untouched)
+        Copy-Item -LiteralPath $RepairedImage -Destination $tmp -Force -ErrorAction Stop
+
+        # 2. swap: original -> backup, repaired -> original name (keeps ACL / owner / creation time)
+        try {
+            [System.IO.File]::Replace($tmp, $orig, $backup, $true)
         }
-        if (Test-Path -LiteralPath $copy) {
-            Write-Warning "Could not delete the deep-scan copy $copy - delete it manually."
+        catch {
+            $acl = Get-Acl -LiteralPath $orig
+            Rename-Item -LiteralPath $orig -NewName ([System.IO.Path]::GetFileName($backup)) -ErrorAction Stop
+            Rename-Item -LiteralPath $tmp -NewName ([System.IO.Path]::GetFileName($orig)) -ErrorAction Stop
+            try { Set-Acl -LiteralPath $orig -AclObject $acl -ErrorAction Stop }
+            catch { $Target.Warnings.Add("Repaired file: the original permissions could not be re-applied ($((Get-InnermostException $_.Exception).Message)) - check ACL / owner, otherwise FSLogix cannot open it.") }
         }
+
+        # 3. verify the replaced file
+        $verify = [FslCheck.VhdInspector]::Inspect($orig)
+        if ($verify.Errors.Count -gt 0) { throw ('the replaced file failed the structural check: ' + ($verify.Errors -join '; ')) }
+
+        $fi = Get-Item -LiteralPath $orig -Force
+        # the whole file was replaced by a verified copy -> findings of the old file are history now
+        $oldFindings = @($Target.Errors) + @($Target.Warnings)
+        $Target.Errors.Clear()
+        $Target.Warnings.Clear()
+        if ($oldFindings.Count -gt 0) { $Target.Notes.Add('Findings before repair: ' + ($oldFindings -join ' | ')) }
+        $Target.Repair = 'Repaired'
+        $Target.BackupFile = $backup
+        $Target.DeepScan = 'Passed (after repair)'
+        $Target.Notes.Add(("File system repaired {0} ({1}); repaired from {2}. Before repair: {3}. Original kept as backup: {4} - delete it after the user logged on successfully." -f (Get-Date).ToString('yyyy-MM-dd HH:mm'), $Detail, $SourceRecord.FullName, $before, $backup))
+        $Target.LastModified = $fi.LastWriteTime
+        $Target.FileSizeBytes = $fi.Length
+        $Target.DaysSinceModified = 0
+        $Target.LogReplayPending = $false
+    }
+    catch {
+        $msg = (Get-InnermostException $_.Exception).Message
+        $restored = $true
+        if (Test-Path -LiteralPath $backup) {
+            try {
+                if (Test-Path -LiteralPath $orig) { Remove-Item -LiteralPath $orig -Force -ErrorAction Stop }
+                Rename-Item -LiteralPath $backup -NewName ([System.IO.Path]::GetFileName($orig)) -ErrorAction Stop
+            }
+            catch { $restored = $false }
+        }
+        $Target.Repair = 'Failed'
+        if ($restored) {
+            $Target.Errors.Add("Repair failed while replacing the file ($msg) - the original container is unchanged / restored.")
+        }
+        else {
+            $Target.Errors.Add("Repair failed ($msg) and the ORIGINAL COULD NOT BE RESTORED automatically - rename $backup back to $([System.IO.Path]::GetFileName($orig)) immediately!")
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-ContainerRepair {
+    # Repairs the file system of $Source on a local work copy and replaces every record in $Targets
+    # (one container, or all Cloud Cache replicas of it) with the verified repaired copy.
+    param($Source, [object[]]$Targets, [string]$WorkFolder, [string]$Stamp, [int]$MinIdleMinutes, [bool]$IgnoreLockFile)
+
+    foreach ($t in $Targets) {
+        $why = Get-RepairBlocker -Record $t -MinIdleMinutes $MinIdleMinutes -IgnoreLockFile $IgnoreLockFile
+        if ($why) {
+            Set-RepairResult -Targets $Targets -State 'Skipped' -Message "Repair skipped - $($t.FullName): $why. Nothing was changed."
+            return
+        }
+    }
+
+    $work = Join-Path -Path $WorkFolder -ChildPath ('repair_{0}_{1}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)), $Source.FileName)
+    $attached = $false
+    try {
+        if (-not (Test-WorkSpace -WorkFolder $WorkFolder -Bytes $Source.FileSizeBytes)) {
+            Set-RepairResult -Targets $Targets -State 'Skipped' -Message 'Repair skipped - not enough free space in the work folder. Nothing was changed.'
+            return
+        }
+
+        # 1. fresh local copy of the source container
+        Copy-Item -LiteralPath $Source.FullName -Destination $work -ErrorAction Stop
+
+        # 2. attach the copy read-write and repair its volume(s)
+        Mount-DiskImage -ImagePath $work -ErrorAction Stop | Out-Null
+        $attached = $true
+        $img = Get-ImageVolumes -ImagePath $work
+        if ($img.Volumes.Count -eq 0) {
+            Set-RepairResult -Targets $Targets -State 'Failed' -Message 'Repair failed - no volume found in the work copy. Original unchanged.' -AsError
+            return
+        }
+        $log = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($vol in $img.Volumes) {
+            $pre = Test-VolumeFileSystem -Volume $vol
+            if ($pre.Ran -and $pre.Clean) { continue }
+            $log.Add((Repair-VolumeFileSystem -Volume $vol))
+
+            # 3. verify the repaired volume
+            $vol2 = $null
+            if ($vol.UniqueId) { $vol2 = Get-Volume -UniqueId $vol.UniqueId -ErrorAction SilentlyContinue }
+            if (-not $vol2) { $vol2 = $vol }
+            $post = Test-VolumeFileSystem -Volume $vol2
+            if (-not ($post.Ran -and $post.Clean)) {
+                Set-RepairResult -Targets $Targets -State 'Failed' -Message "Repair failed - the file system could not be repaired ($($post.Detail)). Original unchanged - restore from a replica or backup." -AsError
+                return
+            }
+        }
+        if ($log.Count -eq 0) { $log.Add('no errors found on a fresh copy - re-scanned clean') }
+
+        Dismount-DiskImage -ImagePath $work -ErrorAction Stop | Out-Null
+        $attached = $false
+
+        # 4. structural check of the repaired copy
+        $chk = [FslCheck.VhdInspector]::Inspect($work)
+        if ($chk.Errors.Count -gt 0) {
+            Set-RepairResult -Targets $Targets -State 'Failed' -Message ('Repair failed - the repaired copy failed the structural check: ' + ($chk.Errors -join '; ') + ' Original unchanged.') -AsError
+            return
+        }
+
+        # 5. replace every target (re-check right before touching it)
+        foreach ($t in $Targets) {
+            $why = Get-RepairBlocker -Record $t -MinIdleMinutes $MinIdleMinutes -IgnoreLockFile $IgnoreLockFile
+            if ($why) {
+                $t.Repair = 'Skipped'
+                $t.Notes.Add("Repair skipped right before replacement - $why. This file was not changed.")
+                continue
+            }
+            Set-RepairedContainer -Target $t -RepairedImage $work -Stamp $Stamp -Detail ($log -join '; ') -SourceRecord $Source
+        }
+    }
+    catch {
+        Set-RepairResult -Targets $Targets -State 'Failed' -Message "Repair failed - $((Get-InnermostException $_.Exception).Message). Original unchanged." -AsError
+    }
+    finally {
+        Remove-WorkCopy -ImagePath $work -Attached $attached
     }
 }
 #endregion
 
 #region ---------- Preparation ----------
 $startTime = Get-Date
+$stamp = $startTime.ToString('yyyyMMdd_HHmmss')
+
+# -WhatIf / -Confirm apply ONLY to the repair step. Internal helper cmdlets (copies, report files,
+# mounting work copies) must keep working, so the preference variables are reset after reading them.
+$repairWhatIf = [bool]$WhatIfPreference
+$noConfirm = [bool]$Force -or ($PSBoundParameters.ContainsKey('Confirm') -and -not [bool]$PSBoundParameters['Confirm'])
+$WhatIfPreference = $false
+$ConfirmPreference = 'None'
+
+if ($Repair) {
+    $DeepScan = [switch]$true
+    if ($repairWhatIf) { Write-Host 'REPAIR MODE (WhatIf) - nothing will be changed, the report shows what would be repaired.' -ForegroundColor Yellow }
+    else { Write-Host 'REPAIR MODE - containers with repairable file-system errors will be repaired and replaced (backup kept).' -ForegroundColor Yellow }
+}
+
 if (-not $ReportFolder) {
     $base = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD.ProviderPath }
     $ReportFolder = Join-Path -Path $base -ChildPath 'FSLogixReports'
@@ -984,6 +1281,12 @@ foreach ($root in $roots) {
     }
 }
 Write-Host ("Found {0} container file(s) in {1} location(s)." -f $todo.Count, $roots.Count) -ForegroundColor Cyan
+if (-not $CloudCache) {
+    $metaCount = @($companionsByFolder.Values | ForEach-Object { $_ } | Where-Object { $_.Name -match '\.vhdx?\.(meta|lock)$' }).Count
+    if ($metaCount -gt 0) {
+        $scanIssues.Add("Cloud Cache files (.meta / .lock) were found next to the containers, but -CloudCache was not used. If these containers are Cloud Cache replicas, run again with all CCD locations and -CloudCache so replicas are compared and repaired consistently.")
+    }
+}
 #endregion
 
 #region ---------- Per file checks ----------
@@ -1004,6 +1307,11 @@ foreach ($item in $todo) {
     }
 
     Invoke-StructureCheck -Record $rec
+
+    if (Test-Path -LiteralPath ($f.FullName + '.lock')) {
+        $rec.HasLockFile = $true
+        $rec.Notes.Add('Cloud Cache lock file (.lock) present - a session may be active.')
+    }
 
     if ($DeepScan) {
         Write-Progress -Activity 'Checking FSLogix containers' -Status ("{0}/{1}  deep scan {2}" -f $i, $todo.Count, $f.Name) -PercentComplete ([int](($i / [math]::Max($todo.Count, 1)) * 100))
@@ -1054,16 +1362,79 @@ if ($CloudCache -and $Path.Count -gt 1) {
     }
 }
 
+#endregion
+
+#region ---------- Repair ----------
+if ($Repair) {
+    foreach ($r in $records) {
+        if ($r.Errors.Count -gt 0 -and -not $r.FsRepairable) {
+            $r.Repair = 'NotRepairable'
+            $r.Notes.Add('Not repairable automatically (structural damage, attach failure, RAW file system or access problem) - restore from a healthy replica or backup.')
+        }
+    }
+
+    $candidates = @($records | Where-Object { $_.FsRepairable })
+    $jobs = New-Object 'System.Collections.Generic.List[object]'
+    if ($CloudCache -and $Path.Count -gt 1) {
+        # Cloud Cache: never repair one replica alone. If a healthy replica exists -> no repair (restore from it).
+        # Otherwise repair the newest damaged replica once and write the result to ALL replicas.
+        foreach ($g in ($candidates | Group-Object { $_.RelativePath.ToLowerInvariant() })) {
+            $all = @($records | Where-Object { $_.RelativePath.ToLowerInvariant() -eq $g.Name })
+            $healthy = @($all | Where-Object { $_.Errors.Count -eq 0 -and $_.DeepScan -eq 'Passed' })
+            if ($healthy.Count -gt 0) {
+                Set-RepairResult -Targets $g.Group -State 'Skipped' -Message ('Automatic repair skipped - a healthy replica exists (' + (($healthy | ForEach-Object { $_.FullName }) -join ', ') + '). Restore by copying the healthy replica over the damaged one while the user is logged off.')
+                continue
+            }
+            $source = $g.Group | Sort-Object LastModified -Descending | Select-Object -First 1
+            $jobs.Add([pscustomobject]@{ Source = $source; Targets = $all })
+        }
+    }
+    else {
+        foreach ($c in $candidates) { $jobs.Add([pscustomobject]@{ Source = $c; Targets = @($c) }) }
+    }
+
+    $yesToAll = $false
+    $noToAll = $false
+    $j = 0
+    foreach ($job in $jobs) {
+        $j++
+        $targetsText = ($job.Targets | ForEach-Object { $_.FullName }) -join "`n  "
+        if ($repairWhatIf) {
+            Write-Host "What if: repair file system of $($job.Source.FullName) and replace:`n  $targetsText" -ForegroundColor Yellow
+            Set-RepairResult -Targets $job.Targets -State 'WhatIf' -Message "WhatIf: would repair the file system (source $($job.Source.FullName)) and replace this file; backup *.$stamp.bak would be kept."
+            continue
+        }
+        if (-not $noConfirm) {
+            $answer = $false
+            try {
+                $answer = $PSCmdlet.ShouldContinue("Repair the file system and replace these container file(s)?`n  $targetsText`nThe original is kept as <file>.$stamp.bak next to it.", 'FSLogix container repair', [ref]$yesToAll, [ref]$noToAll)
+            }
+            catch {
+                Set-RepairResult -Targets $job.Targets -State 'Skipped' -Message 'Repair skipped - confirmation not possible in a non-interactive session (use -Force).'
+                continue
+            }
+            if (-not $answer) {
+                Set-RepairResult -Targets $job.Targets -State 'Declined' -Message 'Repair declined by the operator. Nothing was changed.'
+                continue
+            }
+        }
+        Write-Progress -Activity 'Repairing FSLogix containers' -Status ("{0}/{1}  {2}" -f $j, $jobs.Count, $job.Source.FileName) -PercentComplete ([int](($j / [math]::Max($jobs.Count, 1)) * 100))
+        Invoke-ContainerRepair -Source $job.Source -Targets $job.Targets -WorkFolder $WorkFolder -Stamp $stamp -MinIdleMinutes $RepairMinIdleMinutes -IgnoreLockFile ([bool]$IgnoreLockFile)
+    }
+    Write-Progress -Activity 'Repairing FSLogix containers' -Completed
+}
+
 # Final status
 foreach ($r in $records) {
     if ($r.Errors.Count -gt 0) { $r.Status = 'Error' }
+    elseif ($r.Repair -eq 'Repaired') { $r.Status = 'Repaired' }
     elseif ($r.Warnings.Count -gt 0) { $r.Status = 'Warning' }
     else { $r.Status = 'OK' }
 }
 #endregion
 
 #region ---------- Reports ----------
-$statusOrder = @{ 'Error' = 0; 'Warning' = 1; 'OK' = 2 }
+$statusOrder = @{ 'Error' = 0; 'Repaired' = 1; 'Warning' = 2; 'OK' = 3 }
 $sorted = @($records | Sort-Object @{ Expression = { $statusOrder[$_.Status] } }, RelativePath, Root)
 
 $report = foreach ($r in $sorted) {
@@ -1091,6 +1462,9 @@ $report = foreach ($r in $sorted) {
         DeepScan          = $r.DeepScan
         FileSystem        = $r.FileSystem
         FreeSpacePercent  = $r.FreeSpacePercent
+        Repair            = $r.Repair
+        BackupFile        = $r.BackupFile
+        LockFile          = $r.HasLockFile
         CompanionFiles    = $r.CompanionFiles
         ErrorCount        = $r.Errors.Count
         WarningCount      = $r.Warnings.Count
@@ -1098,7 +1472,6 @@ $report = foreach ($r in $sorted) {
 }
 $report = @($report)
 
-$stamp = $startTime.ToString('yyyyMMdd_HHmmss')
 $csvPath = Join-Path -Path $ReportFolder -ChildPath "FSLogix_HealthReport_$stamp.csv"
 $htmlPath = Join-Path -Path $ReportFolder -ChildPath "FSLogix_HealthReport_$stamp.html"
 
@@ -1107,6 +1480,7 @@ $report | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Delimiter $CsvDel
 $cntOK = @($records | Where-Object Status -eq 'OK').Count
 $cntWarn = @($records | Where-Object Status -eq 'Warning').Count
 $cntErr = @($records | Where-Object Status -eq 'Error').Count
+$cntRep = @($records | Where-Object Status -eq 'Repaired').Count
 $cntInUse = @($records | Where-Object InUse -eq 'Yes').Count
 $totalBytes = ($records | Measure-Object -Property FileSizeBytes -Sum).Sum
 if (-not $totalBytes) { $totalBytes = 0 }
@@ -1123,13 +1497,13 @@ $sb = New-Object System.Text.StringBuilder
  .cards{display:flex;gap:12px;flex-wrap:wrap}
  .card{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:12px 18px;min-width:120px}
  .card .v{font-size:24px;font-weight:600} .card .l{color:#57606a}
- .ok .v{color:#1a7f37} .warn .v{color:#9a6700} .err .v{color:#cf222e}
+ .rep .v{color:#0969da} .ok .v{color:#1a7f37} .warn .v{color:#9a6700} .err .v{color:#cf222e}
  table{border-collapse:collapse;width:100%;background:#fff;border:1px solid #d0d7de}
  th,td{padding:6px 8px;border-bottom:1px solid #eaeef2;text-align:left;vertical-align:top}
  th{background:#f6f8fa;position:sticky;top:0;cursor:pointer;white-space:nowrap}
- tr.Error td:first-child{border-left:4px solid #cf222e} tr.Warning td:first-child{border-left:4px solid #bf8700} tr.OK td:first-child{border-left:4px solid #1a7f37}
+ tr.Repaired td:first-child{border-left:4px solid #0969da} tr.Error td:first-child{border-left:4px solid #cf222e} tr.Warning td:first-child{border-left:4px solid #bf8700} tr.OK td:first-child{border-left:4px solid #1a7f37}
  .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-weight:600;font-size:12px}
- .b-Error{background:#ffebe9;color:#cf222e}.b-Warning{background:#fff8c5;color:#9a6700}.b-OK{background:#dafbe1;color:#1a7f37}
+ .b-Error{background:#ffebe9;color:#cf222e}.b-Warning{background:#fff8c5;color:#9a6700}.b-OK{background:#dafbe1;color:#1a7f37}.b-Repaired{background:#ddf4ff;color:#0969da}
  .small{color:#57606a;font-size:12px} .path{font-family:Consolas,monospace;font-size:12px;word-break:break-all}
  ul.p{margin:0;padding-left:16px} ul.p li{margin:2px 0}
  .toolbar{margin:8px 0;display:flex;gap:8px;align-items:center}
@@ -1137,24 +1511,25 @@ $sb = New-Object System.Text.StringBuilder
  .toolbar button{padding:5px 10px;border:1px solid #d0d7de;border-radius:6px;background:#fff;cursor:pointer}
 </style></head><body>
 <h1>FSLogix container health report</h1>
-<div class="meta">Generated $(ConvertTo-HtmlText $startTime.ToString('yyyy-MM-dd HH:mm:ss')) on $(ConvertTo-HtmlText $env:COMPUTERNAME) by $(ConvertTo-HtmlText "$env:USERDOMAIN\$env:USERNAME") &middot; duration $(ConvertTo-HtmlText ('{0:hh\:mm\:ss}' -f $duration)) &middot; Cloud Cache mode: $(if ($CloudCache) {'yes'} else {'no'}) &middot; Deep scan: $(if ($DeepScan) {'yes'} else {'no'})</div>
+<div class="meta">Generated $(ConvertTo-HtmlText $startTime.ToString('yyyy-MM-dd HH:mm:ss')) on $(ConvertTo-HtmlText $env:COMPUTERNAME) by $(ConvertTo-HtmlText "$env:USERDOMAIN\$env:USERNAME") &middot; duration $(ConvertTo-HtmlText ('{0:hh\:mm\:ss}' -f $duration)) &middot; Cloud Cache mode: $(if ($CloudCache) {'yes'} else {'no'}) &middot; Deep scan: $(if ($DeepScan) {'yes'} else {'no'}) &middot; Repair: $(if ($Repair -and $repairWhatIf) {'WhatIf'} elseif ($Repair) {'yes'} else {'no'})</div>
 <div class="cards">
  <div class="card"><div class="v">$($records.Count)</div><div class="l">Containers</div></div>
  <div class="card ok"><div class="v">$cntOK</div><div class="l">OK</div></div>
  <div class="card warn"><div class="v">$cntWarn</div><div class="l">Warning</div></div>
  <div class="card err"><div class="v">$cntErr</div><div class="l">Error</div></div>
+ <div class="card rep"><div class="v">$cntRep</div><div class="l">Repaired</div></div>
  <div class="card"><div class="v">$cntInUse</div><div class="l">In use</div></div>
  <div class="card"><div class="v">$(Format-GB $totalBytes)</div><div class="l">Total size (GB)</div></div>
 </div>
 "@)
 
 # Locations
-[void]$sb.AppendLine('<h2>Locations</h2><table><tr><th>Location</th><th>Containers</th><th>OK</th><th>Warning</th><th>Error</th><th>Size (GB)</th></tr>')
+[void]$sb.AppendLine('<h2>Locations</h2><table><tr><th>Location</th><th>Containers</th><th>OK</th><th>Warning</th><th>Error</th><th>Repaired</th><th>Size (GB)</th></tr>')
 foreach ($root in $roots) {
     $lr = @($records | Where-Object Root -eq $root)
     $sz = ($lr | Measure-Object -Property FileSizeBytes -Sum).Sum
-    [void]$sb.AppendLine(("<tr><td class='path'>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>" -f (ConvertTo-HtmlText $root), $lr.Count,
-        @($lr | Where-Object Status -eq 'OK').Count, @($lr | Where-Object Status -eq 'Warning').Count, @($lr | Where-Object Status -eq 'Error').Count, (Format-GB ([double]$sz))))
+    [void]$sb.AppendLine(("<tr><td class='path'>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td><td>{6}</td></tr>" -f (ConvertTo-HtmlText $root), $lr.Count,
+        @($lr | Where-Object Status -eq 'OK').Count, @($lr | Where-Object Status -eq 'Warning').Count, @($lr | Where-Object Status -eq 'Error').Count, @($lr | Where-Object Status -eq 'Repaired').Count, (Format-GB ([double]$sz))))
 }
 [void]$sb.AppendLine('</table>')
 
@@ -1168,9 +1543,9 @@ if ($scanIssues.Count -gt 0) {
 [void]$sb.AppendLine(@'
 <h2>Containers</h2>
 <div class="toolbar"><input id="flt" placeholder="Filter (user, path, problem ...)" oninput="applyFilter()">
-<button onclick="setStatus('')">All</button><button onclick="setStatus('Error')">Errors</button><button onclick="setStatus('Warning')">Warnings</button><button onclick="setStatus('OK')">OK</button></div>
+<button onclick="setStatus('')">All</button><button onclick="setStatus('Error')">Errors</button><button onclick="setStatus('Warning')">Warnings</button><button onclick="setStatus('Repaired')">Repaired</button><button onclick="setStatus('OK')">OK</button></div>
 <table id="tbl"><thead><tr>
-<th>Status</th><th>User / SID</th><th>Type</th><th>Container</th><th>Created</th><th>Last modified</th><th>Size GB<br><span class="small">file / max / alloc.</span></th><th>Format</th><th>In use</th><th>Replicas</th><th>Deep scan</th><th>Problems</th><th>Notes</th>
+<th>Status</th><th>User / SID</th><th>Type</th><th>Container</th><th>Created</th><th>Last modified</th><th>Size GB<br><span class="small">file / max / alloc.</span></th><th>Format</th><th>In use</th><th>Replicas</th><th>Deep scan</th><th>Repair</th><th>Problems</th><th>Notes</th>
 </tr></thead><tbody>
 '@)
 foreach ($r in $sorted) {
@@ -1182,16 +1557,18 @@ foreach ($r in $sorted) {
     if ($r.Notes.Count -gt 0) { $notes = '<ul class="p small">' + ((@($r.Notes) | ForEach-Object { "<li>$(ConvertTo-HtmlText $_)</li>" }) -join '') + '</ul>' }
     if ($r.CompanionFiles) { $notes += "<div class='small'>Companion files: $(ConvertTo-HtmlText $r.CompanionFiles)</div>" }
     $deep = ConvertTo-HtmlText $r.DeepScan
+    $rep = ConvertTo-HtmlText $r.Repair
+    if ($r.BackupFile) { $rep += "<br><span class='small path'>backup: $(ConvertTo-HtmlText ([System.IO.Path]::GetFileName($r.BackupFile)))</span>" }
     if ($r.FileSystem) { $deep += "<br><span class='small'>$(ConvertTo-HtmlText $r.FileSystem)" ; if ($null -ne $r.FreeSpacePercent) { $deep += ", $($r.FreeSpacePercent) % free" }; $deep += '</span>' }
 
-    [void]$sb.AppendLine(("<tr class='{0}' data-status='{0}'><td><span class='badge b-{0}'>{0}</span></td><td>{1}<br><span class='small'>{2}</span></td><td>{3}</td><td class='path'>{4}</td><td>{5}</td><td>{6}<br><span class='small'>{7} days ago</span></td><td>{8} / {9} / {10}</td><td>{11} {12}</td><td>{13}</td><td>{14}</td><td>{15}</td><td>{16}</td><td>{17}</td></tr>" -f
+    [void]$sb.AppendLine(("<tr class='{0}' data-status='{0}'><td><span class='badge b-{0}'>{0}</span></td><td>{1}<br><span class='small'>{2}</span></td><td>{3}</td><td class='path'>{4}</td><td>{5}</td><td>{6}<br><span class='small'>{7} days ago</span></td><td>{8} / {9} / {10}</td><td>{11} {12}</td><td>{13}</td><td>{14}</td><td>{15}</td><td>{16}</td><td>{17}</td><td>{18}</td></tr>" -f
         $r.Status,
         (ConvertTo-HtmlText $r.UserName), (ConvertTo-HtmlText $r.SID), (ConvertTo-HtmlText $r.ContainerType),
         (ConvertTo-HtmlText $r.FullName),
         $r.Created.ToString('yyyy-MM-dd HH:mm'), $r.LastModified.ToString('yyyy-MM-dd HH:mm'), $r.DaysSinceModified,
         (Format-GB $r.FileSizeBytes), (Format-GB $r.VirtualSizeBytes), (Format-GB $r.AllocatedBytes),
         (ConvertTo-HtmlText $r.Format), (ConvertTo-HtmlText $r.DiskType), (ConvertTo-HtmlText $r.InUse), (ConvertTo-HtmlText $r.ReplicaCount),
-        $deep, $problems, $notes))
+        $deep, $rep, $problems, $notes))
 }
 [void]$sb.AppendLine(@'
 </tbody></table>
@@ -1207,7 +1584,7 @@ document.querySelectorAll('#tbl th').forEach(function(th,idx){th.addEventListene
  rows.sort(function(a,b){var x=a.cells[idx].textContent,y=b.cells[idx].textContent;return asc?x.localeCompare(y,undefined,{numeric:true}):y.localeCompare(x,undefined,{numeric:true});});
  rows.forEach(function(r){tb.appendChild(r);});});});
 </script>
-<p class="small">Legend: <b>Error</b> = container is damaged / cannot be used reliably. <b>Warning</b> = container works but needs attention (redundancy lost, unclean detach, replica out of sync, low free space, duplicates).
+<p class="small">Legend: <b>Error</b> = container is damaged / cannot be used reliably. <b>Repaired</b> = file system was repaired by this run, original kept as *.bak - verify the user logon, then delete the backup. <b>Warning</b> = container works but needs attention (redundancy lost, unclean detach, replica out of sync, low free space, duplicates).
 Structural checks read the file only (headers, checksums, region tables, metadata, block allocation table); file system checks require -DeepScan.</p>
 </body></html>
 '@)
@@ -1221,6 +1598,7 @@ Write-Host ("Containers : {0}" -f $records.Count)
 Write-Host ("OK         : {0}" -f $cntOK) -ForegroundColor Green
 Write-Host ("Warning    : {0}" -f $cntWarn) -ForegroundColor Yellow
 Write-Host ("Error      : {0}" -f $cntErr) -ForegroundColor Red
+if ($Repair) { Write-Host ("Repaired   : {0}" -f $cntRep) -ForegroundColor Cyan }
 Write-Host ("In use     : {0}" -f $cntInUse)
 Write-Host ("Duration   : {0:hh\:mm\:ss}" -f $duration)
 Write-Host "HTML report: $htmlPath"
@@ -1230,6 +1608,6 @@ foreach ($s in $scanIssues) { Write-Warning $s }
 if ($PassThru) { $report }
 
 if ($cntErr -gt 0) { exit 2 }
-elseif ($cntWarn -gt 0) { exit 1 }
+elseif ($cntWarn -gt 0 -or $cntRep -gt 0) { exit 1 }
 else { exit 0 }
 #endregion
