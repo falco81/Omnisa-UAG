@@ -747,6 +747,9 @@ function New-ContainerRecord {
         FileSystem        = ''
         FreeSpacePercent  = $null
         CompanionFiles    = ''
+        Attach            = 'NotTested'
+        DataReadable      = 'NotTested'
+        DataCheck         = ''
         HasLockFile       = $false
         FsRepairable      = $false
         Repair            = 'NotRequested'
@@ -901,6 +904,118 @@ function Test-VolumeFileSystem {
     return [pscustomobject]@{ Ran = $false; Clean = $false; Detail = "Repair-Volume failed ($rvError) and the volume has no drive letter / path for CHKDSK" }
 }
 
+function Test-ContainerData {
+    # Checks that the data inside an attached container (WORK COPY) can really be read:
+    # root listing, expected folder, NTUSER.DAT registry signature (profile containers) and a sample
+    # of files read from disk (first 64 KB each). Reparse points (profile junctions) are not followed.
+    param([string]$VolumeRoot, [string]$ContainerType, [int]$SampleSize = 200)
+
+    $details = New-Object 'System.Collections.Generic.List[string]'
+    $result = [pscustomobject]@{ Readable = 'No'; Detail = ''; MissingFolder = $null; FailedFiles = '' }
+
+    try {
+        $top = @(Get-ChildItem -LiteralPath $VolumeRoot -Force -ErrorAction Stop)
+    }
+    catch {
+        $result.Detail = "the root of the volume cannot be listed ($((Get-InnermostException $_.Exception).Message))"
+        return $result
+    }
+
+    $expected = $null
+    if ($ContainerType -eq 'Profile') { $expected = 'Profile' }
+    elseif ($ContainerType -eq 'Office (ODFC)') { $expected = 'ODFC' }
+    $base = $VolumeRoot
+    if ($expected) {
+        $exp = Join-Path -Path $VolumeRoot -ChildPath $expected
+        if (Test-Path -LiteralPath $exp) { $base = $exp }
+        else { $result.MissingFolder = $expected; $details.Add("folder \$expected missing") }
+    }
+    if ($top.Count -eq 0) { $details.Add('volume is empty') }
+
+    $hiveBad = $false
+    if ($ContainerType -eq 'Profile' -and -not $result.MissingFolder) {
+        $hive = Join-Path -Path $base -ChildPath 'NTUSER.DAT'
+        if (Test-Path -LiteralPath $hive) {
+            try {
+                $fs = [System.IO.File]::Open($hive, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try {
+                    $sig = New-Object byte[] 4
+                    $n = $fs.Read($sig, 0, 4)
+                }
+                finally { $fs.Dispose() }
+                if ($n -eq 4 -and [System.Text.Encoding]::ASCII.GetString($sig) -eq 'regf') { $details.Add('NTUSER.DAT valid (regf)') }
+                else { $hiveBad = $true; $details.Add('NTUSER.DAT has no valid registry signature') }
+            }
+            catch {
+                $hiveBad = $true
+                $details.Add("NTUSER.DAT not readable ($((Get-InnermostException $_.Exception).Message))")
+            }
+        }
+        else {
+            $hiveBad = $true
+            $details.Add('NTUSER.DAT missing')
+        }
+    }
+
+    # sample read
+    $ok = 0; $ioErr = 0; $denied = 0; $dirErr = 0
+    $failed = New-Object 'System.Collections.Generic.List[string]'
+    $buffer = New-Object byte[] 65536
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($base)
+    while ($stack.Count -gt 0 -and ($ok + $ioErr + $denied) -lt $SampleSize) {
+        $dir = $stack.Pop()
+        $entries = $null
+        try { $entries = (New-Object System.IO.DirectoryInfo $dir).GetFileSystemInfos() }
+        catch {
+            $ex = Get-InnermostException $_.Exception
+            if ($ex -is [System.UnauthorizedAccessException]) { $denied++ } else { $dirErr++; if ($failed.Count -lt 3) { $failed.Add($dir) } }
+            continue
+        }
+        foreach ($e in $entries) {
+            if (($ok + $ioErr + $denied) -ge $SampleSize) { break }
+            if ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e.FullName); continue }
+            try {
+                $fs = [System.IO.File]::Open($e.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try { [void]$fs.Read($buffer, 0, $buffer.Length) } finally { $fs.Dispose() }
+                $ok++
+            }
+            catch {
+                $ex = Get-InnermostException $_.Exception
+                if ($ex -is [System.UnauthorizedAccessException]) { $denied++ }
+                else { $ioErr++; if ($failed.Count -lt 3) { $failed.Add($e.FullName.Substring($VolumeRoot.Length)) } }
+            }
+        }
+    }
+    $details.Add(("sample: {0} file(s) read OK, {1} read error(s), {2} folder error(s), {3} access denied" -f $ok, $ioErr, $dirErr, $denied))
+    if ($failed.Count -gt 0) { $result.FailedFiles = $failed -join ', '; $details.Add("failed: $($result.FailedFiles)") }
+
+    if ($ContainerType -eq 'Profile' -and ($hiveBad -or $result.MissingFolder)) { $result.Readable = 'No' }
+    elseif ($ok -eq 0 -and ($ioErr + $dirErr) -gt 0) { $result.Readable = 'No' }
+    elseif (($ioErr + $dirErr) -gt 0) { $result.Readable = 'Partial' }
+    elseif ($ok -eq 0 -and $denied -gt 0) { $result.Readable = 'AccessDenied' }
+    else { $result.Readable = 'Yes' }
+
+    $result.Detail = $details -join '; '
+    return $result
+}
+
+function Add-DataResult {
+    # Copies a Test-ContainerData result into a record and adds the matching findings.
+    param($Record, $Data)
+    $Record.DataReadable = $Data.Readable
+    $Record.DataCheck = $Data.Detail
+    switch ($Data.Readable) {
+        'No'           { $Record.Errors.Add("Data inside the container are NOT readable - $($Data.Detail). The user would get a broken or temporary profile.") }
+        'Partial'      { $Record.Errors.Add("Data inside the container are only partially readable (read errors = damaged files / file system) - $($Data.Detail).") }
+        'AccessDenied' { $Record.Warnings.Add("Data check inconclusive - access to the files inside the container was denied to the scanning account ($($Data.Detail)).") }
+    }
+    if ($Data.MissingFolder -and $Record.ContainerType -ne 'Profile') {
+        $Record.Warnings.Add("Expected root folder '\$($Data.MissingFolder)' not found inside the container.")
+    }
+}
+
 function Repair-VolumeFileSystem {
     # Offline repair of a volume of a WORK COPY. Returns a short description of what was run.
     param($Volume)
@@ -935,11 +1050,15 @@ function Invoke-DeepScan {
 
     if ($Record.InUse -ne 'No') {
         $Record.DeepScan = 'Skipped'
+        $Record.Attach = 'NotTested (in use)'
         $Record.Notes.Add('Deep scan skipped - the container is in use or its state is unknown.')
         return
     }
     if ($Record.Errors.Count -gt 0) {
         $Record.DeepScan = 'Skipped'
+        $Record.Attach = 'NotTested (structural errors - attach would fail)'
+        $Record.DataReadable = 'No'
+        $Record.DataCheck = 'container structure is damaged - data not accessible without restore'
         $Record.Notes.Add('Deep scan skipped - structural errors were found already.')
         return
     }
@@ -958,9 +1077,13 @@ function Invoke-DeepScan {
         try {
             Mount-DiskImage -ImagePath $copy -ErrorAction Stop | Out-Null
             $attached = $true
+            $Record.Attach = 'Yes'
         }
         catch {
             $Record.DeepScan = 'Failed'
+            $Record.Attach = 'No'
+            $Record.DataReadable = 'No'
+            $Record.DataCheck = 'container could not be attached'
             $Record.Errors.Add("Container cannot be attached (FSLogix would fail the same way): $((Get-InnermostException $_.Exception).Message)")
             return
         }
@@ -973,6 +1096,9 @@ function Invoke-DeepScan {
         }
         if ($img.Volumes.Count -eq 0) {
             $Record.DeepScan = 'Failed'
+            $Record.Attach = 'Yes (no volume)'
+            $Record.DataReadable = 'No'
+            $Record.DataCheck = 'no partition / volume inside the container'
             $Record.Errors.Add('Deep scan: no partition / volume found inside the container (partition table damaged or disk never formatted).')
             return
         }
@@ -983,6 +1109,9 @@ function Invoke-DeepScan {
             $Record.FileSystem = $fsType
             if (-not $fsType -or $fsType -in 'Unknown', 'RAW') {
                 $failed = $true
+                $Record.Attach = 'Yes (RAW volume)'
+                $Record.DataReadable = 'No'
+                $Record.DataCheck = 'file system is RAW / not recognized'
                 $Record.Errors.Add('Deep scan: file system is RAW / not recognized - the volume inside the container is corrupt (not repairable by this script, restore from replica or backup).')
                 continue
             }
@@ -992,6 +1121,17 @@ function Invoke-DeepScan {
                 if ($Record.FreeSpacePercent -lt $MinFreeSpacePercent) {
                     $Record.Warnings.Add(("Only {0} % free space inside the container ({1} GB of {2} GB) - the profile may run full." -f $Record.FreeSpacePercent, (Format-GB $vol.SizeRemaining), (Format-GB $vol.Size)))
                 }
+            }
+
+            # Data readability (before the FS scan, so the copy reflects the original as closely as possible)
+            $volRoot = $null
+            if ($vol.DriveLetter -and $vol.DriveLetter -ne [char]0) { $volRoot = "$($vol.DriveLetter):\" } elseif ($vol.Path) { $volRoot = $vol.Path }
+            if ($volRoot) {
+                Add-DataResult -Record $Record -Data (Test-ContainerData -VolumeRoot $volRoot -ContainerType $Record.ContainerType)
+            }
+            else {
+                $Record.DataReadable = 'NotTested'
+                $Record.DataCheck = 'volume has no drive letter / path'
             }
 
             $fs = Test-VolumeFileSystem -Volume $vol
@@ -1012,17 +1152,6 @@ function Invoke-DeepScan {
                 $Record.Notes.Add("Deep scan: $($fs.Detail).")
             }
 
-            # Expected root folder
-            $volRoot = $null
-            if ($vol.DriveLetter -and $vol.DriveLetter -ne [char]0) { $volRoot = "$($vol.DriveLetter):\" } elseif ($vol.Path) { $volRoot = $vol.Path }
-            $expected = $null
-            if ($Record.ContainerType -eq 'Profile') { $expected = 'Profile' }
-            elseif ($Record.ContainerType -eq 'Office (ODFC)') { $expected = 'ODFC' }
-            if ($expected -and $volRoot) {
-                if (-not (Test-Path -LiteralPath (Join-Path -Path $volRoot -ChildPath $expected))) {
-                    $Record.Warnings.Add("Deep scan: expected root folder '\$expected' not found inside the container.")
-                }
-            }
         }
         if ($failed) { $Record.DeepScan = 'Failed' } else { $Record.DeepScan = 'Passed' }
     }
@@ -1068,7 +1197,7 @@ function Get-RepairBlocker {
 
 function Set-RepairedContainer {
     # Replaces one container with the repaired work copy. Original is kept as backup; rollback on failure.
-    param($Target, [string]$RepairedImage, [string]$Stamp, [string]$Detail, $SourceRecord)
+    param($Target, [string]$RepairedImage, [string]$Stamp, [string]$Detail, $SourceRecord, $DataResult)
 
     $orig = $Target.FullName
     $tmp = "$orig.repair-tmp"
@@ -1103,6 +1232,12 @@ function Set-RepairedContainer {
         $Target.Repair = 'Repaired'
         $Target.BackupFile = $backup
         $Target.DeepScan = 'Passed (after repair)'
+        $Target.Attach = 'Yes'
+        if ($DataResult) {
+            $Target.DataReadable = $DataResult.Readable
+            $Target.DataCheck = 'after repair: ' + $DataResult.Detail
+            if ($DataResult.Readable -eq 'Partial') { $Target.Warnings.Add("After repair some files are still not readable (lost during the corruption) - $($DataResult.Detail).") }
+        }
         $Target.Notes.Add(("File system repaired {0} ({1}); repaired from {2}. Before repair: {3}. Original kept as backup: {4} - delete it after the user logged on successfully." -f (Get-Date).ToString('yyyy-MM-dd HH:mm'), $Detail, $SourceRecord.FullName, $before, $backup))
         $Target.LastModified = $fi.LastWriteTime
         $Target.FileSizeBytes = $fi.Length
@@ -1182,6 +1317,21 @@ function Invoke-ContainerRepair {
         }
         if ($log.Count -eq 0) { $log.Add('no errors found on a fresh copy - re-scanned clean') }
 
+        # data check on the repaired copy - never replace the original with an unreadable container
+        $postData = $null
+        foreach ($vol in $img.Volumes) {
+            $v = $null
+            if ($vol.UniqueId) { $v = Get-Volume -UniqueId $vol.UniqueId -ErrorAction SilentlyContinue }
+            if (-not $v) { $v = $vol }
+            $root = $null
+            if ($v.DriveLetter -and $v.DriveLetter -ne [char]0) { $root = "$($v.DriveLetter):\" } elseif ($v.Path) { $root = $v.Path }
+            if ($root) { $postData = Test-ContainerData -VolumeRoot $root -ContainerType $Source.ContainerType; break }
+        }
+        if ($postData -and $postData.Readable -eq 'No') {
+            Set-RepairResult -Targets $Targets -State 'Failed' -Message "Repair failed - the data in the repaired copy are still not readable ($($postData.Detail)). Original unchanged - restore from a replica or backup." -AsError
+            return
+        }
+
         Dismount-DiskImage -ImagePath $work -ErrorAction Stop | Out-Null
         $attached = $false
 
@@ -1200,7 +1350,7 @@ function Invoke-ContainerRepair {
                 $t.Notes.Add("Repair skipped right before replacement - $why. This file was not changed.")
                 continue
             }
-            Set-RepairedContainer -Target $t -RepairedImage $work -Stamp $Stamp -Detail ($log -join '; ') -SourceRecord $Source
+            Set-RepairedContainer -Target $t -RepairedImage $work -Stamp $Stamp -Detail ($log -join '; ') -SourceRecord $Source -DataResult $postData
         }
     }
     catch {
@@ -1467,6 +1617,9 @@ $report = foreach ($r in $sorted) {
         InUse             = $r.InUse
         LogReplayPending  = $r.LogReplayPending
         ReplicaCount      = $r.ReplicaCount
+        Attach            = $r.Attach
+        DataReadable      = $r.DataReadable
+        DataCheck         = $r.DataCheck
         DeepScan          = $r.DeepScan
         FileSystem        = $r.FileSystem
         FreeSpacePercent  = $r.FreeSpacePercent
@@ -1489,6 +1642,8 @@ $cntOK = @($records | Where-Object Status -eq 'OK').Count
 $cntWarn = @($records | Where-Object Status -eq 'Warning').Count
 $cntErr = @($records | Where-Object Status -eq 'Error').Count
 $cntRep = @($records | Where-Object Status -eq 'Repaired').Count
+$cntNoAttach = @($records | Where-Object { $_.Attach -eq 'No' -or $_.Attach -like 'Yes (*' }).Count
+$cntUnreadable = @($records | Where-Object { $_.DataReadable -in 'No', 'Partial' }).Count
 $cntInUse = @($records | Where-Object InUse -eq 'Yes').Count
 $totalBytes = ($records | Measure-Object -Property FileSizeBytes -Sum).Sum
 if (-not $totalBytes) { $totalBytes = 0 }
@@ -1512,7 +1667,7 @@ $sb = New-Object System.Text.StringBuilder
  tr.Repaired td:first-child{border-left:4px solid #0969da} tr.Error td:first-child{border-left:4px solid #cf222e} tr.Warning td:first-child{border-left:4px solid #bf8700} tr.OK td:first-child{border-left:4px solid #1a7f37}
  .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-weight:600;font-size:12px}
  .b-Error{background:#ffebe9;color:#cf222e}.b-Warning{background:#fff8c5;color:#9a6700}.b-OK{background:#dafbe1;color:#1a7f37}.b-Repaired{background:#ddf4ff;color:#0969da}
- .small{color:#57606a;font-size:12px} .path{font-family:Consolas,monospace;font-size:12px;word-break:break-all}
+ .dok{color:#1a7f37;font-weight:600} .dbad{color:#cf222e;font-weight:600} .small{color:#57606a;font-size:12px} .path{font-family:Consolas,monospace;font-size:12px;word-break:break-all}
  ul.p{margin:0;padding-left:16px} ul.p li{margin:2px 0}
  .toolbar{margin:8px 0;display:flex;gap:8px;align-items:center}
  .toolbar input{padding:5px 8px;border:1px solid #d0d7de;border-radius:6px;width:320px}
@@ -1526,6 +1681,8 @@ $sb = New-Object System.Text.StringBuilder
  <div class="card warn"><div class="v">$cntWarn</div><div class="l">Warning</div></div>
  <div class="card err"><div class="v">$cntErr</div><div class="l">Error</div></div>
  <div class="card rep"><div class="v">$cntRep</div><div class="l">Repaired</div></div>
+ <div class="card err"><div class="v">$(if ($DeepScan) { $cntNoAttach } else { '-' })</div><div class="l">Not attachable / no usable volume</div></div>
+ <div class="card err"><div class="v">$(if ($DeepScan) { $cntUnreadable } else { '-' })</div><div class="l">Data not / partially readable</div></div>
  <div class="card"><div class="v">$cntInUse</div><div class="l">In use</div></div>
  <div class="card"><div class="v">$(Format-GB $totalBytes)</div><div class="l">Total size (GB)</div></div>
 </div>
@@ -1553,7 +1710,7 @@ if ($scanIssues.Count -gt 0) {
 <div class="toolbar"><input id="flt" placeholder="Filter (user, path, problem ...)" oninput="applyFilter()">
 <button onclick="setStatus('')">All</button><button onclick="setStatus('Error')">Errors</button><button onclick="setStatus('Warning')">Warnings</button><button onclick="setStatus('Repaired')">Repaired</button><button onclick="setStatus('OK')">OK</button></div>
 <table id="tbl"><thead><tr>
-<th>Status</th><th>User / SID</th><th>Type</th><th>Container</th><th>Created</th><th>Last modified</th><th>Size GB<br><span class="small">file / max / alloc.</span></th><th>Format</th><th>In use</th><th>Replicas</th><th>Deep scan</th><th>Repair</th><th>Problems</th><th>Notes</th>
+<th>Status</th><th>User / SID</th><th>Type</th><th>Container</th><th>Created</th><th>Last modified</th><th>Size GB<br><span class="small">file / max / alloc.</span></th><th>Format</th><th>In use</th><th>Replicas</th><th>Attach / data</th><th>Deep scan</th><th>Repair</th><th>Problems</th><th>Notes</th>
 </tr></thead><tbody>
 '@)
 foreach ($r in $sorted) {
@@ -1566,17 +1723,21 @@ foreach ($r in $sorted) {
     if ($r.CompanionFiles) { $notes += "<div class='small'>Companion files: $(ConvertTo-HtmlText $r.CompanionFiles)</div>" }
     $deep = ConvertTo-HtmlText $r.DeepScan
     $rep = ConvertTo-HtmlText $r.Repair
+    $dataCls = switch ($r.DataReadable) { 'Yes' { 'dok' } 'No' { 'dbad' } 'Partial' { 'dbad' } default { 'small' } }
+    $attCls = if ($r.Attach -eq 'Yes') { 'dok' } elseif ($r.Attach -eq 'No' -or $r.Attach -like 'Yes (*') { 'dbad' } else { 'small' }
+    $att = "<span class='$attCls'>Attach: $(ConvertTo-HtmlText $r.Attach)</span><br><span class='$dataCls'>Data: $(ConvertTo-HtmlText $r.DataReadable)</span>"
+    if ($r.DataCheck) { $att += "<br><span class='small'>$(ConvertTo-HtmlText $r.DataCheck)</span>" }
     if ($r.BackupFile) { $rep += "<br><span class='small path'>backup: $(ConvertTo-HtmlText ([System.IO.Path]::GetFileName($r.BackupFile)))</span>" }
     if ($r.FileSystem) { $deep += "<br><span class='small'>$(ConvertTo-HtmlText $r.FileSystem)" ; if ($null -ne $r.FreeSpacePercent) { $deep += ", $($r.FreeSpacePercent) % free" }; $deep += '</span>' }
 
-    [void]$sb.AppendLine(("<tr class='{0}' data-status='{0}'><td><span class='badge b-{0}'>{0}</span></td><td>{1}<br><span class='small'>{2}</span></td><td>{3}</td><td class='path'>{4}</td><td>{5}</td><td>{6}<br><span class='small'>{7} days ago</span></td><td>{8} / {9} / {10}</td><td>{11} {12}</td><td>{13}</td><td>{14}</td><td>{15}</td><td>{16}</td><td>{17}</td><td>{18}</td></tr>" -f
+    [void]$sb.AppendLine(("<tr class='{0}' data-status='{0}'><td><span class='badge b-{0}'>{0}</span></td><td>{1}<br><span class='small'>{2}</span></td><td>{3}</td><td class='path'>{4}</td><td>{5}</td><td>{6}<br><span class='small'>{7} days ago</span></td><td>{8} / {9} / {10}</td><td>{11} {12}</td><td>{13}</td><td>{14}</td><td>{15}</td><td>{16}</td><td>{17}</td><td>{18}</td><td>{19}</td></tr>" -f
         $r.Status,
         (ConvertTo-HtmlText $r.UserName), (ConvertTo-HtmlText $r.SID), (ConvertTo-HtmlText $r.ContainerType),
         (ConvertTo-HtmlText $r.FullName),
         $r.Created.ToString('yyyy-MM-dd HH:mm'), $r.LastModified.ToString('yyyy-MM-dd HH:mm'), $r.DaysSinceModified,
         (Format-GB $r.FileSizeBytes), (Format-GB $r.VirtualSizeBytes), (Format-GB $r.AllocatedBytes),
         (ConvertTo-HtmlText $r.Format), (ConvertTo-HtmlText $r.DiskType), (ConvertTo-HtmlText $r.InUse), (ConvertTo-HtmlText $r.ReplicaCount),
-        $deep, $rep, $problems, $notes))
+        $att, $deep, $rep, $problems, $notes))
 }
 [void]$sb.AppendLine(@'
 </tbody></table>
@@ -1593,7 +1754,7 @@ document.querySelectorAll('#tbl th').forEach(function(th,idx){th.addEventListene
  rows.forEach(function(r){tb.appendChild(r);});});});
 </script>
 <p class="small">Legend: <b>Error</b> = container is damaged / cannot be used reliably. <b>Repaired</b> = file system was repaired by this run, original kept as *.bak - verify the user logon, then delete the backup. <b>Warning</b> = container works but needs attention (redundancy lost, unclean detach, replica out of sync, low free space, duplicates).
-Structural checks read the file only (headers, checksums, region tables, metadata, block allocation table); file system checks require -DeepScan.</p>
+Structural checks read the file only (headers, checksums, region tables, metadata, block allocation table). Attach, data readability (NTUSER.DAT signature + sample of files read) and file system checks require -DeepScan and are performed on a local copy.</p>
 </body></html>
 '@)
 [System.IO.File]::WriteAllText($htmlPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))

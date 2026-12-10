@@ -193,12 +193,26 @@ Everything from **Scan**, plus a file-system check inside each container.
 | 1 | Skip if `InUse` ≠ `No` or structural errors were found (attaching would fail or disturb a session). | – |
 | 2 | Check free space in the work folder (container size × 1.1 + 1 GB). | local |
 | 3 | **Copy** the container to `WorkFolder\scan_<random>_<name>` (`Copy-Item`, reads the whole file). | share → local |
-| 4 | **Attach the copy** read-write (`Mount-DiskImage`). Attach failure = *Error* (FSLogix would fail the same way). The VHDX log of the copy is replayed by Windows during attach. | local copy |
+| 4 | **Attach the copy** read-write (`Mount-DiskImage`). Result goes to the `Attach` column. Attach failure = *Error* (FSLogix would fail the same way). The VHDX log of the copy is replayed by Windows during attach. | local copy |
 | 5 | Wait for the disk, assign a **temporary drive letter** to the copy's partition (FSLogix disks have the *no default drive letter* attribute). | local copy |
-| 6 | Volume checks: RAW / unknown file system = *Error*; free space vs. `-MinFreeSpacePercent`. | local copy |
+| 6 | Volume checks: no volume or RAW / unknown file system = *Error* (`Attach = Yes (no volume)` / `Yes (RAW volume)`, `Data = No`); free space vs. `-MinFreeSpacePercent`. | local copy |
+| 6a | **Data readability check** (before the file-system scan, so the copy still reflects the original): root of the volume can be listed; expected folder `\Profile` / `\ODFC` exists; for profile containers `NTUSER.DAT` exists and starts with the registry signature `regf`; a **sample of up to 200 files** is opened and the first 64 KB of each is read (profile junctions / reparse points are not followed). Result in `DataReadable` + `DataCheck`. | local copy |
 | 7 | **File-system scan**: `Repair-Volume -Scan`, fallback read-only `chkdsk` (without `/f`). Anything other than *NoErrorsFound* = *Error*, marked as **repairable**. If the scan cannot run at all, the real reason is reported as a warning, together with the NTFS health status of the volume. | local copy |
-| 8 | Check the expected root folder `\Profile` or `\ODFC`. | local copy |
 | 9 | **Detach and delete** the copy (retries; warning if it cannot be deleted). | local |
+
+### Attach and data readability
+
+| `Attach` | `DataReadable` | Meaning |
+|---|---|---|
+| `Yes` | `Yes` | Container attaches, the volume is readable, `NTUSER.DAT` is valid, all sampled files can be read. |
+| `Yes` | `Partial` | Attaches, but some files / folders cannot be read (I/O errors) → damaged files or file system. **Error.** |
+| `Yes` | `No` | Attaches, but the profile is unusable: `\Profile` or `NTUSER.DAT` missing / invalid, or nothing can be read. **Error** – the user would get a broken or temporary profile. |
+| `Yes` | `AccessDenied` | Files inside are protected against the scanning account; result inconclusive. **Warning.** |
+| `Yes (no volume)` / `Yes (RAW volume)` | `No` | Virtual disk attaches, but contains no usable partition / file system. **Error.** |
+| `No` | `No` | Container cannot be attached at all. **Error** – FSLogix would fail the same way. |
+| `NotTested …` | `NotTested` / `No` | Scan without `-DeepScan`, container in use, or structural damage (then `Data = No`, restore needed). |
+
+Read errors in the sample are listed (first three files) in `DataCheck`, so you can see which part of the profile is affected.
 
 ### What it changes
 
@@ -269,6 +283,7 @@ Everything from **Scan**, plus a file-system check inside each container.
 | 4 | Attach the copy read-write, temporary drive letter. | local copy | No |
 | 5 | For each volume: scan; if not clean → **`Repair-Volume -OfflineScanAndFix`**, fallback **`chkdsk /f /x`**. | local copy | No |
 | 6 | **Verify**: scan again – must be *NoErrorsFound* / chkdsk exit 0. Otherwise `Failed`, stop. | local copy | No |
+| 6a | **Data check of the repaired copy** (same as deep scan). `DataReadable = No` → `Failed`, original is **not** replaced. `Partial` → repair continues, a warning lists files that stayed unreadable (lost during the corruption). | local copy | No |
 | 7 | Detach the copy; **structural check** of the repaired VHDX. Errors → `Failed`, stop. | local copy | No |
 | 8 | **Pre-check the target again** (same as step 1). Changed meanwhile → this target `Skipped`. | share (read) | No |
 | 9 | Upload the repaired copy next to the original as `<container>.repair-tmp`. | local → share | No |
@@ -366,6 +381,7 @@ The same timestamp is used for the `.bak` files of a repair run, so backup and r
 ### HTML
 
 - Summary: containers, OK, warning, error, repaired, in use, total size; mode flags (Cloud Cache, deep scan, repair)
+- Cards *Not attachable / no usable volume* and *Data not / partially readable* (deep scan only)
 - Per-location table
 - *Scan issues* (unreachable locations, enumeration errors, Cloud Cache hint)
 - Detail table sorted by severity with text filter, status buttons and sortable columns
@@ -386,6 +402,9 @@ The same timestamp is used for the `.bak` files of a repair run, so backup and r
 | `LogReplayPending` | VHDX not cleanly detached |
 | `ReplicaCount` | Cloud Cache: present / expected |
 | `DeepScan` | `NotRequested`, `Passed`, `Failed`, `Skipped`, `Passed (after repair)` |
+| `Attach` | `Yes`, `No`, `Yes (no volume)`, `Yes (RAW volume)`, `NotTested`, `NotTested (in use)`, `NotTested (structural errors - attach would fail)` |
+| `DataReadable` | `Yes`, `Partial`, `No`, `AccessDenied`, `NotTested` |
+| `DataCheck` | What was verified: NTUSER.DAT signature, number of sample files read OK / with errors, first failed files |
 | `FileSystem`, `FreeSpacePercent` | From deep scan |
 | `Repair` | `NotRequested`, `Repaired`, `Failed`, `Skipped`, `Declined`, `WhatIf`, `NotRepairable` |
 | `BackupFile` | Path of the `.bak` created by the repair |
